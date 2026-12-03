@@ -12,6 +12,10 @@ interface ScheduleDao {
     @Query("SELECT * FROM schedules WHERE trashed = 0 AND start <= :rangeEnd ORDER BY start")
     suspend fun activeUntil(rangeEnd: Long): List<Schedule>
 
+    /** v59（计划整合 P1）：某专项计划下的全部未回收日程 */
+    @Query("SELECT * FROM schedules WHERE trashed = 0 AND planId = :planId ORDER BY start")
+    suspend fun ofPlan(planId: Long): List<Schedule>
+
     @Query("SELECT * FROM schedules WHERE trashed = 1 ORDER BY trashedAt DESC")
     suspend fun trashed(): List<Schedule>
 
@@ -60,6 +64,18 @@ interface ScheduleDao {
 interface TodoDao {
     @Query("SELECT * FROM todos WHERE trashed = 0 ORDER BY date, due, priority")
     suspend fun active(): List<Todo>
+
+    /** v59（计划整合 P1）：某专项计划下的全部未回收待办 */
+    @Query("SELECT * FROM todos WHERE trashed = 0 AND planId = :planId ORDER BY date, due, priority")
+    suspend fun ofPlan(planId: Long): List<Todo>
+
+    /** v60（计划整合 P2）：同习惯身份的全部未回收待办（跨段聚合用） */
+    @Query("SELECT * FROM todos WHERE trashed = 0 AND habitKey = :habitKey ORDER BY date")
+    suspend fun ofHabit(habitKey: String): List<Todo>
+
+    /** v60：设习惯身份（merge 操作） */
+    @Query("UPDATE todos SET habitKey = :habitKey, updatedAt = :now WHERE id = :id")
+    suspend fun setHabitKey(id: Long, habitKey: String, now: Long)
 
     @Query("SELECT * FROM todos WHERE trashed = 0 AND date = :dayKey ORDER BY due, priority")
     suspend fun byDate(dayKey: Long): List<Todo>

@@ -1,5 +1,6 @@
 package io.github.m0use001.planability.ai.ptl
 
+import io.github.m0use001.planability.ai.MEMORY_BODY_MAX
 import io.github.m0use001.planability.ai.UsageLedger
 import io.github.m0use001.planability.ai.memoryScopeOf
 import io.github.m0use001.planability.core.AppTime
@@ -1179,7 +1180,8 @@ object ToolExecImpls {
                 }
             }
             "memory_add" -> {
-                val body = a.optString("body").trim()
+                // 2026-11-27：正文与整理器同一上限——模型曾把项目文件全文当记忆正文存（B 组噪音）
+                val body = a.optString("body").trim().take(MEMORY_BODY_MAX)
                 val memName = a.optString("name").trim().ifBlank { "memory-" + (System.currentTimeMillis() % 100000) }
                 if (body.isEmpty()) return ToolExecResult.fail("记忆正文为空")
                 val memType = a.optString("type", "project").takeIf { it in listOf("project", "feedback", "reference", "skill") } ?: "project"
@@ -2436,6 +2438,11 @@ object ToolExecImpls {
             "checkin_query", "checkin_add", "screen_time_query", "plan_category_list", "plan_category_create" -> {
                 PlanTools.run(name, a, sessionId) ?: ToolExecResult.fail("未知工具：" + name)
             }
+            // v59（计划整合 P1）：专项计划（归组/版本/批次变更）——独立文件，
+            // 与 PlanTools 同理避免 execute 再撞 JVM 64KB 单方法上限
+            "plan_create", "plan_query", "plan_patch", "plan_archive" -> {
+                PlanWorkspaceTools.run(name, a, sessionId) ?: ToolExecResult.fail("未知工具：" + name)
+            }
             // 生活数据第二批（专注/周报/成就/草稿/回收站/笔记本），同上拆在 LifeTools
             // 2026-11-07 真机验收抓到接线断点：LifeTools 内部 when 里挂着处理器的
             // kb_ask/note_link/pending_commit/pending_ignore/pending_suggest 五个工具
@@ -2492,12 +2499,17 @@ object ToolExecImpls {
                 "todo", "待办" -> {
                     val all = Graph.db.todoDao().all()
                     val active = all.filter { !it.done && !it.trashed }
-                    val done = all.filter { it.done && !it.trashed }
-                    val trashed = all.filter { it.trashed }
                     val logs = Graph.db.doneLogDao().between(0L, AppTime.dayKey(today))
-                    out.appendLine("待办总记录 " + all.size + " 条：未完成 " + active.size + " / 已完成 " + done.size + " / 回收站 " + trashed.size)
-                    val total = active.size + done.size
-                    if (total > 0) out.appendLine("历史完成率 " + (done.size * 100 / total) + "%")
+                    // 2026-12-03 口径统一：完成率改成**按实例**（与首页/计划页/日历同源），
+                    // 别再用主记录 done 标记算——重复模板行永不置 done，会把自己的打卡习惯算成「未完成」。
+                    val lookback = if (days > 0) days else 365
+                    val hs = Graph.plan.historyStats(lookback)
+                    out.appendLine("待办 " + hs.series + " 条（非重复 " + hs.oneOff + " / 重复系列 " + hs.repeating + " / 回收站 " + hs.trashed + "）")
+                    if (hs.expected > 0) {
+                        out.appendLine("近 " + lookback + " 天实例完成率 " + (hs.done * 100 / hs.expected) + "%（完成 " + hs.done + " / 应完成 " + hs.expected + " 个实例日）")
+                    } else {
+                        out.appendLine("近 " + lookback + " 天没有应完成的实例日")
+                    }
                     out.appendLine("【创建趋势】" + trendLines(all.filter { it.date > 0 }.groupingBy { it.date }.eachCount(), days, today).joinToString("；"))
                     out.appendLine("【完成趋势】" + trendLines(logs.groupingBy { it.date }.eachCount(), days, today).joinToString("；"))
                         if (active.isNotEmpty()) {

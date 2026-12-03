@@ -62,6 +62,8 @@ object PermPolicy {
     private val BUILTIN_WRITE_TOOLS: Set<String> = setOf(
         "schedule_create", "schedule_update", "schedule_delete_today", "schedule_delete",
         "todo_create", "todo_complete", "todo_edit", "todo_delete",
+        // v59（计划整合 P1）：专项计划写类（plan_query 读类不入此表）
+        "plan_create", "plan_patch", "plan_archive",
         "checkin_add",
         "focus_add", "pending_add", "trash_restore",
         // v53 助理中枢：commit 入库进时间轴（写）；suggest 只改草稿建议时段、ignore 改草稿状态，同为写

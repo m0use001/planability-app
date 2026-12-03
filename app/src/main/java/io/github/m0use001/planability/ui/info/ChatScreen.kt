@@ -1320,6 +1320,7 @@ fun ChatScreen(
     if (showWorkflow) {
         WorkflowPanelSheet(
             plans = remember(state.messages) { parsePlanChecklists(state.messages) },
+            sessionId = currentId,
             assistantLabel = assistantLabel,
             modelName = chatModelName,
             thinkingLevel = thinking,
@@ -1874,7 +1875,9 @@ fun ChatScreen(
  *  · 每片内容在真正滚动到它时才 parse —— 单测见 ChatMessagePartsTest / 会话进场压测。
  */
 private val msgPartCountCache = androidx.collection.LruCache<String, Int>(1024)
-private val msgChunkCache = androidx.collection.LruCache<String, List<String>>(4)
+// 2026-11-27：4 → 64。预解析器（见 prefetchParts）会把邻近消息的切块提前备好，
+// LRU=4 时预取与在屏互踢，等于白做。
+private val msgChunkCache = androidx.collection.LruCache<String, List<String>>(64)
 
 private fun partKey(msg: ChatMessage): String =
     msg.id.toString() + ":" + msg.content.hashCode() + ":" + msg.content.length
@@ -1893,6 +1896,66 @@ private fun cachedChunks(msg: ChatMessage): List<String> {
     val res = markdownChunks(msg.content)
     msgChunkCache.put(key, res)
     return res
+}
+
+// ---------- 片段结构缓存 + 后台预解析（2026-11-27，用户「进微积分会话公式一股脑渲染、
+// 排版剧烈波动」） ----------
+//
+// v78 的「滚到才 parse」把成本推迟进了滚动手势：每滚到一片，主线程现场 chunks+parse
+// 并突插一大块新内容，LazyColumn 在手势中高度跳变 = 用户看到的「一股脑渲染、剧烈波动」。
+// 公式位图本就有全库预热（warmUpFormulas），剩下的就是这个**段结构**的解析时机。
+//
+// 方案 = 用户提的「自动扫描渲染」的安全形态：
+//  · [partSegments]：片结构缓存（命中 O(1)）；片渲染 remember 直接读它，未命中才现场
+//    parse（兜底，行为与 v78 一致）；
+//  · [prefetchParts]：后台单线程限速扫描——视口停稳后从**离视口最近的片**开始，把整条
+//    会话的片结构慢慢扫进缓存（纯字符串扫描，无 Compose 状态）；用户滚到时已命中。
+//  · 限速（每片 yield + 2ms）与单线程并行度：v78 修的就是「全量 parse 灌满主线程」，
+//    这里绝不在主线程跑，也不许把核占满（发烫教训）。
+//  · 内存：LRU 上限 512 片（段+串 ≈ 会话文本的 2~3 倍，超长会话 ~20MB 级），有界可回收；
+//    与 v78 的 768MB 不同——那是一次性 parse 全 history 的中间产物堆峰值。
+private val msgPartSegCache = androidx.collection.LruCache<String, List<ChatSegment>>(512)
+
+private fun partSegKey(msg: ChatMessage, index: Int): String =
+    msg.id.toString() + "#" + index + ":" + msg.content.hashCode() + ":" + msg.content.length
+
+/** 片渲染取段：先查预解析缓存，未命中现场 parse 并入缓存（v78 行为兜底）。 */
+private fun partSegments(msg: ChatMessage, index: Int): List<ChatSegment> {
+    val key = partSegKey(msg, index)
+    msgPartSegCache.get(key)?.let { return it }
+    val chunks = cachedChunks(msg)
+    val segs = runCatching {
+        ChatComp.parse(chunks.getOrElse(index) { chunks.lastOrNull() ?: msg.content })
+    }.getOrElse { listOf(ChatSegment.Md(msg.content)) }
+    msgPartSegCache.put(key, segs)
+    return segs
+}
+
+/** 预解析专用单线程（limitedParallelism(1)：多会话/多次重启的扫描串行化）。 */
+private val partPrefetchDispatcher =
+    kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1)
+
+/**
+ * 后台预解析：把 [build] 里离条目 [center] 从近到远的所有已完成消息片扫进 [msgPartSegCache]。
+ * 幂等（已缓存 O(1) 跳过）、可取消（collectLatest 在滚动时重启，已扫的不浪费）、限速。
+ */
+private suspend fun prefetchParts(build: MessageListBuild, center: Int) {
+    val parts = build.items.withIndex()
+        .map { (i, item) -> i to item }
+        .filter { it.second is MessageListItem.Part }
+        .map { (i, item) -> i to item as MessageListItem.Part }
+        .filter { (_, p) -> p.node.msg.status != "streaming" }
+        .sortedBy { (i, _) -> kotlin.math.abs(i - center) }
+    if (parts.isEmpty()) return
+    kotlinx.coroutines.withContext(partPrefetchDispatcher) {
+        for ((_, p) in parts) {
+            // 取消传播靠每片的 delay(2)（可取消挂起点）：collectLatest 在滚动重启时
+            // 取消上一个扫描协程，循环当轮退出。不需要显式 isActive 检查。
+            partSegments(p.node.msg, p.index)
+            kotlinx.coroutines.yield()
+            kotlinx.coroutines.delay(2)
+        }
+    }
 }
 
 @Composable
@@ -2052,6 +2115,17 @@ private fun MessageList(
                     )
             }
         }
+    }
+    // 2026-11-27 后台预解析：视口停稳 180ms 后，从离视口最近的片开始把整条会话的片
+    // 结构扫进缓存（collectLatest——连续滚动不断以新位置重启，停稳才真正开扫；进场
+    // 恢复阅读位置后同样触发）。用户滚到时 remember 直接命中，不再现场 parse。
+    LaunchedEffect(listBuild) {
+        snapshotFlow { listState.layoutInfo }
+            .collectLatest {
+                kotlinx.coroutines.delay(180)
+                // 中心 = 当前视口顶条（读 listState 而非闭包 info：执行时以最新布局为准）
+                prefetchParts(listBuild, listState.firstVisibleItemIndex)
+            }
     }
     // 2026-11-19：**手指是不是按在列表上**——贴底时判断「用户在拖」的唯一可靠信号。
     // `isScrollInProgress` 分不清「我们自己的 scrollToItem」和「用户的手势」：
@@ -2323,7 +2397,14 @@ private fun MessageList(
             return@LaunchedEffect
         }
         // 2026-11-24「流式跟一会就停」根修（用户实测）：详见 BottomClamp.Input.cleanFollow。
-        var cleanFollow = false
+        // 2026-11-27「贴底发消息后全程不跟、结束猛跳」根修（用户实测）：cleanFollow 是本
+        // effect 的局部变量，每轮流式启动都被归零——而**贴底发送**恰恰在 streaming 置位
+        // 之前就把视口顶离了底（用户消息入列长一行），流式第一帧起 `lastVisibleIsLast`
+        // 就是 false（末项=视口外的「生成中」活行）、cleanFollow 又是 false，且它翻 true
+        // 的唯一途径是先贴平、贴平又依赖先钳——鸡生蛋死锁，整个流式不跟，结尾 snapToBottom
+        // 猛跳。修复：以「跟随中且无用户滚动」为先验（autoFollow=true 正是贴底发送/发送
+        // 接管后的状态）；pinned 闸保证 autoFollow=false 时不受影响。
+        var cleanFollow = autoFollow
         snapshotFlow {
             val info = listState.layoutInfo
             io.github.m0use001.planability.core.BottomClamp.Input(
@@ -2389,11 +2470,11 @@ private fun MessageList(
                 if (item is MessageListItem.Part) {
                     val msg = item.node.msg
                     val isLastMsg = state.messages.lastOrNull()?.id == msg.id
-                    // v78：片内容按需解析——只有真正滚到这一片才 parse（缓存只在屏 1~2 条）
+                    // v78：片内容按需解析——只有真正滚到这一片才 parse。
+                    // 2026-11-27：改为读预解析缓存（partSegments，命中 O(1)）；后台扫描器
+                    // 会把邻近片提前备好，滚到时不再现场 parse（排版波动根因），未命中才兜底。
                     val partSegs = remember(msg.id, msg.content.hashCode(), item.index) {
-                        runCatching {
-                            ChatComp.parse(cachedChunks(msg).getOrElse(item.index) { cachedChunks(msg).lastOrNull() ?: msg.content })
-                        }.getOrElse { listOf(ChatSegment.Md(msg.content)) }
+                        partSegments(msg, item.index)
                     }
                     Box(
                         Modifier.padding(top = topPad)
@@ -2755,13 +2836,19 @@ internal fun MessageBubble(
                                 selectable = false
                             )
                         is ChatSegment.Card ->
-                            ComponentCard(
-                                seg, msg.content, userTexts, onSendCard, onOpenFile,
-                                onTrace = { line ->
-                                    scope.launch { ChatEngine.appendToMessage(msg.sessionId, msg.id, line) }
-                                },
-                                stale = stale
-                            )
+                            if (seg.type == "image") {
+                                VisualCard(seg, msg.sessionId, onOpenFile)
+                            } else {
+                                ComponentCard(
+                                    seg, msg.content, userTexts, onSendCard, onOpenFile,
+                                    onTrace = { line ->
+                                        scope.launch { ChatEngine.appendToMessage(msg.sessionId, msg.id, line) }
+                                    },
+                                    stale = stale
+                                )
+                            }
+                        is ChatSegment.RawCard ->
+                            VisualCard(seg, msg.sessionId, onOpenFile)
                     }
                 }
                 if (isLastPart && msg.status == "stopped") {
@@ -2818,13 +2905,19 @@ internal fun MessageBubble(
                                     selectable = false
                                 )
                             is ChatSegment.Card ->
-                                ComponentCard(
-                                    seg, msg.content, userTexts, onSendCard, onOpenFile,
-                                    onTrace = { line ->
-                                        scope.launch { ChatEngine.appendToMessage(msg.sessionId, msg.id, line) }
-                                    },
-                                    stale = stale
-                                )
+                                if (seg.type == "image") {
+                                    VisualCard(seg, msg.sessionId, onOpenFile)
+                                } else {
+                                    ComponentCard(
+                                        seg, msg.content, userTexts, onSendCard, onOpenFile,
+                                        onTrace = { line ->
+                                            scope.launch { ChatEngine.appendToMessage(msg.sessionId, msg.id, line) }
+                                        },
+                                        stale = stale
+                                    )
+                                }
+                            is ChatSegment.RawCard ->
+                                VisualCard(seg, msg.sessionId, onOpenFile)
                         }
                     }
                     if (msg.status == "stopped") {
@@ -3515,7 +3608,8 @@ internal fun toolWrittenPath(content: String): String? {
     // 用同一份文件类型真相判断：文本类（含 .md/.htm/.json…）+ 办公三件套/pdf 都给「打开」入口，
     // 之前写死了一小串扩展名，结果是刚生成的 .htm 没有出口（真机 2026-10-20 看到只有「撤销」）。
     return if (io.github.m0use001.planability.core.FileKinds.isText(path) ||
-        ext in setOf("docx", "xlsx", "pptx", "pdf")
+        ext in setOf("docx", "xlsx", "pptx", "pdf") ||
+        ext in io.github.m0use001.planability.ui.files.IMAGE_EXTS || ext == "svg"
     ) path else null
 }
 

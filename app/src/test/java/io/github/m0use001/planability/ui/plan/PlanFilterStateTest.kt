@@ -46,7 +46,8 @@ class PlanFilterStateTest {
         val c = code()
         assertTrue(
             "维度清单必须是同一个常量同时供标题和下拉项使用（各写一份就会一个加了另一个没加）",
-            c.contains("private val FILTER_DIMS = listOf(\"状态\", \"分类\", \"标签\", \"重要性\", \"紧急性\")")
+            // v59 起加「计划」维度（专项计划筛选）
+            c.contains("private val FILTER_DIMS = listOf(\"状态\", \"分类\", \"标签\", \"重要性\", \"紧急性\", \"计划\")")
         )
         assertTrue(
             "下拉项必须遍历 FILTER_DIMS，不能另写一份 listOf",

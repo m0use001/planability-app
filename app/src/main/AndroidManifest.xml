@@ -570,19 +570,7 @@
 
 
 
-        <receiver
-            android:name=".widget.TodayWidgetReceiver"
-            android:label="@string/widget_today_name"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_today" />
-        </receiver>
-
-        <!-- 跨零点刷新：每天 00:02 把 6 个组件重推一次，避免早上看到「昨天的日期」。
+        <!-- 跨零点刷新：每天 00:02 把 5 个组件重推一次，避免早上看到「昨天的日期」。
              一次性闹钟 + 收到后自己重排，见 WidgetDailyRefresh。 -->
         <receiver
             android:name=".widget.WidgetDailyRefreshReceiver"
@@ -609,30 +597,6 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_countdown" />
         </receiver>
-
-        <!-- 多天总览：3 天 / 1 周 / 1 月 的日程情况，点右上角胶囊直选范围（见 RangeWidget.kt） -->
-        <receiver
-            android:name=".widget.RangeWidgetReceiver"
-            android:label="@string/widget_range_name"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_range" />
-        </receiver>
-
-        <!-- 多天总览直选的透明中转页：组件点按启动 Activity 不受 ColorOS 后台广播限流
-             （actionRunCallback 广播曾「延迟极大/整段被吞」）；data Uri 区分三档。 -->
-        <activity
-            android:name=".widget.RangeSwitchActivity"
-            android:exported="false"
-            android:theme="@style/PlanabilityRangeSwitchTheme"
-            android:noHistory="true"
-            android:excludeFromRecents="true"
-            android:taskAffinity=""
-            android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <!-- 屏幕使用时间：谷歌同款（总时长 + 分 App 叠圆），放大显示更多 App 行，
              右上角刷新热区。数据在 data/ScreenTimeStats（与评分页屏幕时间同口径）。 -->

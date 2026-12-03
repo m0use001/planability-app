@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBars
@@ -153,7 +155,7 @@ private data class PlanDrillKey(val segment: Int, val id: Long)
  * 抽成常量是因为下拉标题和下拉项必须是同一份清单 —— 各写一个 `listOf` 就会一个加了另一个没加，
  * 表现为"标题写重要性、点开却没有这一项"。
  */
-private val FILTER_DIMS = listOf("状态", "分类", "标签", "重要性", "紧急性")
+private val FILTER_DIMS = listOf("状态", "分类", "标签", "重要性", "紧急性", "计划")
 
 /**
  * 筛选胶囊（2026-10-25 用户：时间范围与状态「分的太开」，要 2 行内显示完）。
@@ -232,6 +234,8 @@ fun PlanScreen() {
     var statusFilter by remember { mutableStateOf("active") } // all / active / done / overdue
     var schedules by remember { mutableStateOf<List<ScheduleOcc>>(emptyList()) }
     var todos by remember { mutableStateOf<List<Todo>>(emptyList()) }
+    // 重复系列的每日实例（点代表行展开明细用）
+    var seriesInstances by remember { mutableStateOf<Map<Long, List<Todo>>>(emptyMap()) }
     var stats by remember { mutableStateOf<Map<Long, SupervisionStat>>(emptyMap()) }
     var overviews by remember { mutableStateOf<Map<Long, SupervisionOverview>>(emptyMap()) }
     // v23：逐日账本（已过期列表 + 展开明细 + 补交共用同一份）
@@ -250,6 +254,9 @@ fun PlanScreen() {
     // v28：重要性/紧急性筛选（null = 不限）；档位 0-4，与编辑器双滑块同一套
     var impFilter by remember { mutableStateOf<Int?>(null) }
     var urgFilter by remember { mutableStateOf<Int?>(null) }
+    // v59（计划整合 P1）：专项计划筛选（0 = 全部计划；>0 = 只看该计划下的待办/日程）
+    var planFilter by remember { mutableStateOf(0L) }
+    var availablePlans by remember { mutableStateOf<List<io.github.m0use001.planability.data.Plan>>(emptyList()) }
     // v28：标签名 → 色相（行首色条与标签 chip 都用它）
     var labelHues by remember { mutableStateOf<Map<String, Float>>(emptyMap()) }
     // v28：着色模式开关在「我的」（plan.colorByUrgency）
@@ -297,6 +304,8 @@ fun PlanScreen() {
     var showCatMenu by remember { mutableStateOf(false) }
     // v23：已过期 → 展开明细 → 点某天补交
     var expandedOverdue by remember { mutableStateOf<Long?>(null) }
+    // 点开"重复系列代表行"→ 展开每日明细的底部 sheet（存模板 id）
+    var seriesDetailId by remember { mutableStateOf<Long?>(null) }
     var backfillTarget by remember { mutableStateOf<Pair<Todo, CheckinDay>?>(null) }
 
     // v68（2026-11-21「纸条导航」）：上面 2026-11-01 的「切走就收编辑器/分类管理」
@@ -398,10 +407,13 @@ fun PlanScreen() {
         val overviews: Map<Long, SupervisionOverview>,
         val ledgers: Map<Long, List<CheckinDay>>,
         val overdueCount: Int,
-        val todos: List<Todo>
+        val todos: List<Todo>,
+        val plans: List<io.github.m0use001.planability.data.Plan> = emptyList(),
+        /** 重复系列的每日实例（点代表行展开明细用）；key=模板 id */
+        val series: Map<Long, List<Todo>> = emptyMap()
     )
 
-    LaunchedEffect(version, range, statusFilter, tagFilter, labelFilter, impFilter, urgFilter) {
+    LaunchedEffect(version, range, statusFilter, tagFilter, labelFilter, impFilter, urgFilter, planFilter) {
         // 2026-11-02 性能（用户「软件用起来很卡」）：本 effect 的 6 个 key 任一变化都会
         // 全量重算——scheduleOccurrences 在「全部」档要展开 730 天的重复实例、
         // activeTodos+过滤+排序+多个监督统计串行跑。LaunchedEffect 在主线程，
@@ -439,7 +451,9 @@ fun PlanScreen() {
             // v28：重要性/紧急性两维（与编辑器双滑块同一套 0-4 档），null = 不限
             val im = impFilter == null || occ.schedule.importance == impFilter
             val ug = urgFilter == null || occ.schedule.urgency == urgFilter
-            tg && lf && st && im && ug
+            // v59：专项计划筛选（0=全部）
+            val pl = planFilter == 0L || occ.schedule.planId == planFilter
+            tg && lf && st && im && ug && pl
         }
         val all = Graph.plan.activeTodos()
         val supIds = all.filter { it.supervisionEnabled }.map { it.id }.toSet()
@@ -454,68 +468,57 @@ fun PlanScreen() {
         val ledgersX = if (ledgerTodos.isEmpty()) emptyMap()
         else Graph.plan.checkinLedgers(ledgerTodos).associate { it.first.id to it.second }
 
-        // 2026-10-29：重复待办勾完被滚到下一期，原行离开当天列表 —— 「今天/已归档」里
-        // 要把当日完成流水还原成显示副本（done=true、date=那天），否则打卡完就"消失"。
-        // 只并入当前范围里的那些天；副本 id 与原行相同，所以列表 key 要带 date。
-        // 「全部」只往回看 90 天：再往前每天一条副本会把列表撑爆，也不是"今天视图"要回答的问题。
-        val rolledFrom = if (range == "all") today.minusDays(90) else from
-        val rolledViews = Graph.plan.doneOccurrences(AppTime.dayKey(rolledFrom), AppTime.dayKey(to))
-        // 过期口径（2026-10-30 扩）：①监督账本欠卡（原有）②**普通待办日期已过且未完成**——
-        // 与账本"今天还没过完不算欠"同口径，当天的不算；完成的不算；未排日期（date=0）不算。
-        // 两路按 id 去重后给角标计数。
+        // 2026-11-30 根治重构：计划页走「实例单源」——按区间取每天实例（todosBetween），
+        // 重复待办按系列分组、折叠成一行代表（点击展开每日明细）；一次性/未排期原样一行。
+        // 与首页 loadDay 完全同源，不再是"正主+完成副本+欠账副本"三路拼。
         val todayKey = AppTime.dayKey(today)
-        val plainOverdueIds = (all + rolledViews)
-            .filter { it.date > 0 && it.date < todayKey && !it.done }
-            .map { it.id }.toSet()
-        val ledgerOverdueIds = ledgersX.filterValues { days -> days.any { it.state == CheckinDay.MISSED } }.keys
-        val overdueX = (plainOverdueIds + ledgerOverdueIds).size
-        // 2026-11-03 用户实测「设了每天的背单词，今天-全部视图看不到」：本页「今天」范围
-        // 此前只认 date==今天 / 永久 / 无日期，漏了**过期未勾、今天仍命中相位的重复待办**
-        // （单行滚期漏勾的欠账）——与首页 loadDay 是同一批洞。补今日欠账副本（date=今天，
-        // 其余字段不动、id 保留），**只在「今天」范围并入**：近 7/30 天/全部范围里原行
-        // 按旧日期已可见，再并副本就是双显。
-        val dayOverdueViews = if (range == "today") {
-            all.filter { needsTodayOverdueCopy(it, todayKey) }
-                .mapNotNull { t ->
-                    val excluded = t.excludedDates.split(",")
-                        .mapNotNull { it.trim().toLongOrNull() }.toSet()
-                    io.github.m0use001.planability.data.overdueDayView(t, today, todayKey, emptySet(), excluded)
-                }
-        } else emptyList()
-        val todosX = (all + rolledViews + dayOverdueViews).filter { t ->
-            val inRange = when (range) {
-                "today" -> t.date == todayKey || (t.date == 0L) || (t.permanent && !permanentWeeklyOffToday(t, today))
-                // 与上面 (from, to) 同源：近 N 天 = 过去 N 天 + 未来 N 天
-                "week" -> t.date in AppTime.dayKey(from)..AppTime.dayKey(to) || t.permanent || (t.date == 0L)
-                "month" -> t.date in AppTime.dayKey(from)..AppTime.dayKey(to) || t.permanent || (t.date == 0L)
-                else -> true
-            }
+        val instances = Graph.plan.todosBetween(AppTime.dayKey(from), AppTime.dayKey(to))
+        // 未排期（date==0）不属于任何一天，单独按行出现一次
+        val unscheduled = all.filter { it.date == 0L }
+        val filtered = (instances + unscheduled).filter { t ->
             val st = when (statusFilter) {
-                // v53：循环待办「今天」那份即使已完成也算进行中（勾完不该从今天消失，
-                // 见 TodoListFilters 注释）。一次性待办仍是勾完即归档。
-                "active" -> io.github.m0use001.planability.data.TodoListFilters.inActiveList(t, todayKey, range)
+                "active" -> !t.done
                 "done" -> t.done
-                // 过期 = 欠打卡（监督）或日期已过未完成（普通）；完成的不用再提醒
-                "overdue" -> (t.date > 0 && t.date < todayKey && !t.done) ||
-                    (ledgersX[t.id] ?: emptyList()).any { it.state == CheckinDay.MISSED }
+                "overdue" -> t.date > 0 && t.date < todayKey && !t.done
                 else -> true
             }
-            // 范围筛选对「已过期」没意义（欠的是过去的日子），只保留分类/标签筛选
-            val rangeOk = if (statusFilter == "overdue") true else inRange
             val tg = tagFilter == null || t.tagId == tagFilter
             val lf = labelFilter == null || io.github.m0use001.planability.ui.common.parseLabels(t.labels).contains(labelFilter)
             val im = impFilter == null || t.importance == impFilter
             val ug = urgFilter == null || t.urgency == urgFilter
-            rangeOk && st && tg && lf && im && ug
-        }.let { list ->
-            // 已过期排前面：先按「欠打卡天数」，普通过期的按日期越久越靠前
-            if (statusFilter == "overdue") list.sortedWith(
+            val pl = planFilter == 0L || t.planId == planFilter
+            st && tg && lf && im && ug && pl
+        }
+        // 分组：重复按 id 聚成系列（只留一个代表，明细进 seriesMap 供"点开展开"）；其余原样
+        val grouped = linkedMapOf<Long, MutableList<Todo>>()
+        filtered.forEach { t -> grouped.getOrPut(t.id) { mutableListOf() }.add(t) }
+        val seriesMap = HashMap<Long, List<Todo>>()
+        val display = ArrayList<Todo>()
+        for ((id, list) in grouped) {
+            val isSeries = list.size > 1 || (list.first().repeatType != "none" && list.first().repeatType.isNotBlank())
+            if (isSeries) {
+                val sorted = list.sortedBy { it.date }
+                seriesMap[id] = sorted
+                display += sorted.firstOrNull { it.date == todayKey }
+                    ?: sorted.minByOrNull { kotlin.math.abs(it.date - todayKey) } ?: sorted.first()
+            } else {
+                display += list.first()
+            }
+        }
+        val todosX = if (statusFilter == "overdue")
+            display.sortedWith(
                 compareByDescending<Todo> { CheckinLedger.missedCount(ledgersX[it.id] ?: emptyList()) }
                     .thenBy { it.date }
-            ) else list
-        }
+            ) else display
+        // 过期角标：区间内含"日期已过未完成"的实例，或监督欠卡
+        // 2026-12-03：过期角标**只数与列表同源**——当前区间实例里"日期已过未完成"的去重习惯数。
+        // 旧版把"监督账本里有过任一老缺卡的习惯"也算进来，但那些老缺卡不在当前区间/列表里
+        // → 角标显示"过期 2"、列表却"没有过期的待办"（虚空过期）。统一到实例源。
+        val plainOverdueIds = instances.filter { it.date > 0 && it.date < todayKey && !it.done }.map { it.id }.toSet()
+        val overdueX = plainOverdueIds.size
             // 结果打包回主线程（Default 线程里不碰 Compose state）
-            PlanData(tagsX, huesX, schedulesX, statsX, overviewsX, ledgersX, overdueX, todosX)
+            val plansX = Graph.plan.activePlans()
+            PlanData(tagsX, huesX, schedulesX, statsX, overviewsX, ledgersX, overdueX, todosX, plansX, seriesMap)
         }
         // 主线程：只做 state 赋值
         tags = r.tags
@@ -526,6 +529,58 @@ fun PlanScreen() {
         ledgers = r.ledgers
         overdueCount = r.overdueCount
         todos = r.todos
+        seriesInstances = r.series
+        availablePlans = r.plans
+    }
+
+    // B：重复系列「每日明细」底部 sheet（点代表行展开；逐天打卡/取消，落在那天）
+    seriesDetailId?.let { sid ->
+        val list = seriesInstances[sid].orEmpty()
+        androidx.compose.material3.ModalBottomSheet(
+            onDismissRequest = { seriesDetailId = null },
+            contentWindowInsets = { WindowInsets.navigationBars }
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {
+                Text(
+                    list.firstOrNull()?.title ?: "重复系列",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold
+                )
+                Text(
+                    "共 ${list.size} 天 · 点任意一天打卡/取消",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                )
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 460.dp)) {
+                    itemsIndexed(list, key = { _, it -> it.date }) { _, inst ->
+                        val d = java.time.Instant.ofEpochMilli(inst.date).atZone(AppTime.zone).toLocalDate()
+                        val wd = "一二三四五六日"[d.dayOfWeek.value - 1]
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable {
+                                    haptics.perform(HapticEngine.Kind.Select)
+                                    scope.launch { Graph.plan.completeTodo(inst, d) }
+                                }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (inst.done) "✓" else "○",
+                                color = if (inst.done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.width(24.dp)
+                            )
+                            Text("${d.monthValue}月${d.dayOfMonth}日 周$wd", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                            when {
+                                inst.done -> Text("已打卡", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                inst.percentDone in 1..99 -> Text("${inst.percentDone}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    }
+                }
+            }
+        }
     }
 
     // Router：全局搜索等入口直达编辑器
@@ -684,6 +739,7 @@ fun PlanScreen() {
                                     if (i != 2) labelFilter = null
                                     if (i != 3) impFilter = null
                                     if (i != 4) urgFilter = null
+                                    if (i != 5) planFilter = 0L
                                     haptics.perform(HapticEngine.Kind.Select)
                                 }
                             )
@@ -812,6 +868,24 @@ fun PlanScreen() {
                                         Text(io.github.m0use001.planability.data.PriorityMap.labelOf(lv))
                                     }
                                 }
+                            )
+                        }
+                    }
+                    // v59（计划整合 P1）：专项计划筛选——让散落的备考条目按计划归拢
+                    5 -> {
+                        FillFilterChip(
+                            selected = planFilter == 0L,
+                            onClick = { planFilter = 0L; haptics.perform(HapticEngine.Kind.Select) },
+                            label = { Text("全部计划") }
+                        )
+                        availablePlans.forEach { p ->
+                            FillFilterChip(
+                                selected = planFilter == p.id,
+                                onClick = {
+                                    planFilter = if (planFilter == p.id) 0L else p.id
+                                    haptics.perform(HapticEngine.Kind.Select)
+                                },
+                                label = { Text(p.title + "（rev " + p.revision + "）") }
                             )
                         }
                     }
@@ -1048,7 +1122,8 @@ fun PlanScreen() {
                                 stat = if (todo.supervisionEnabled) stats[todo.id] else null,
                                 overview = if (todo.supervisionEnabled) overviews[todo.id] else null,
                                 ledger = ledgers[todo.id],
-                                expanded = statusFilter == "overdue" && expandedOverdue == todo.id,
+                                // 2026-12-02：展开逐日明细不再绑「过期」筛选——任何状态点「展开哪几天没完成」都要能展开
+                                expanded = expandedOverdue == todo.id,
                                 tags = tags,
                                 labelHues = labelHues,
                                 labelTints = globalLabels.tints,
@@ -1085,7 +1160,11 @@ fun PlanScreen() {
                                 flat = twoPane,
                                 selected = twoPane && selectedTodo == todo.id,
                                 onClick = {
-                                    openTodoEditor(todo.id)
+                                    // B：仅"普通百分比重复"（无监督账本视图的）用每日明细 sheet；
+                                    // 监督习惯已有"展开哪几天没完成"的账本视图，不能再来第二套口径（否则两处打卡数据不一致）。
+                                    if (seriesInstances.containsKey(todo.id) && !todo.supervisionEnabled)
+                                        seriesDetailId = todo.id
+                                    else openTodoEditor(todo.id)
                                 }
                             )
                             if (twoPane && idx < todos.lastIndex) io.github.m0use001.planability.ui.common.BoardRowDivider()
@@ -1249,25 +1328,38 @@ fun PlanScreen() {
             loaded = true
         }
         if (loaded) {
-            io.github.m0use001.planability.ui.common.BackfillCheckinDialog(
-                todo = t,
-                day = d.date.toLocalDate(),
-                existing = existing.value,
-                onDismiss = { backfillTarget = null },
-                onSave = { rec ->
-                    scope.launch {
-                        val day = d.date.toLocalDate()
-                        if (rec == null) {
-                            // 2026-11-14：撤销统一走 undoCheckinDay（原 removeCheckin+toggleCheck
-                            // 连监督开关都不判、没卡时「撤销」会打出一张卡，且不撤 done）
-                            Graph.plan.undoCheckinDay(t.id, day)
-                        } else {
-                            Graph.plan.backfillCheck(t.id, day, rec)
+            val day = d.date.toLocalDate()
+            if (io.github.m0use001.planability.data.TodoProgress.isEnabled(t.percentDone)) {
+                // 2026-12-03 简化：percent 习惯只设"当天进度%"，不再走强制输时间的补交弹窗（那套只留给纯打卡习惯）
+                PercentDaySheet(
+                    todo = t,
+                    day = day,
+                    initialPercent = d.percent ?: 0,
+                    isDone = d.state == CheckinDay.DONE || d.state == CheckinDay.LATE,
+                    onSave = { p -> scope.launch { Graph.plan.setDayProgress(t.id, day, p) }; backfillTarget = null },
+                    onUndo = { scope.launch { Graph.plan.clearDayProgress(t.id, day) }; backfillTarget = null },
+                    onDismiss = { backfillTarget = null }
+                )
+            } else {
+                io.github.m0use001.planability.ui.common.BackfillCheckinDialog(
+                    todo = t,
+                    day = day,
+                    existing = existing.value,
+                    onDismiss = { backfillTarget = null },
+                    onSave = { rec ->
+                        scope.launch {
+                            if (rec == null) {
+                                // 2026-11-14：撤销统一走 undoCheckinDay（原 removeCheckin+toggleCheck
+                                // 连监督开关都不判、没卡时「撤销」会打出一张卡，且不撤 done）
+                                Graph.plan.undoCheckinDay(t.id, day)
+                            } else {
+                                Graph.plan.backfillCheck(t.id, day, rec)
+                            }
                         }
+                        backfillTarget = null
                     }
-                    backfillTarget = null
-                }
-            )
+                )
+            }
         }
     }
     if (showCategories) {
@@ -1728,6 +1820,20 @@ private fun TodoRow(
     val haptics = LocalHaptics.current
     val missed = ledger?.let { CheckinLedger.missedCount(it) } ?: 0
     val late = ledger?.let { CheckinLedger.lateCount(it) } ?: 0
+    // 2026-12-02：「连续/完成率」也从**同一份 ledger** 派生（此前用 SupervisionStat/Overview 另一套区间，
+    // 跨习惯时起止不同 → 与下方「共N天·按时/补交/未完成」对不上）。一个习惯只认 ledger 一个源，彻底自洽。
+    val ledgerStreak = ledger?.let { days ->
+        var s = 0
+        for (d in days) {
+            when (d.state) {
+                CheckinDay.DONE, CheckinDay.LATE -> s++
+                CheckinDay.PENDING -> {}
+                else -> break
+            }
+        }
+        s
+    } ?: 0
+    val ledgerRate = ledger?.let { CheckinLedger.rate(it) }
     Column(
         Modifier
             .fillMaxWidth()
@@ -1838,27 +1944,28 @@ private fun TodoRow(
                     }
                 }
             }
-            // 统计单独一行：连续/完成率/欠/补交 —— 不和日期时间挤在同一行
-            val hasStats = stat != null || (overview?.expectedDays ?: 0) > 1 || missed > 0 || late > 0
+            // 统计单独一行：连续/完成率/欠/补交 —— 有账本时全部从**同一份 ledger**派生，与下方明细彻底自洽
+            val effStreak = if (ledger != null) ledgerStreak else (stat?.streak ?: 0)
+            val effExpected = if (ledger != null) ledger.size else (overview?.expectedDays ?: 0)
+            val effRate = if (ledger != null) (ledgerRate ?: 0) else (overview?.rate ?: 0)
+            val hasStats = effStreak > 0 || effExpected > 1 || missed > 0 || late > 0
             if (hasStats) {
                 Spacer(Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    stat?.let {
-                        Text("连续${it.streak}天", style = MaterialTheme.typography.labelSmall,
+                    if (effStreak > 0) {
+                        Text("连续${effStreak}天", style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary)
                     }
                     // v23：长期待办给加权完成率；欠账和补交一起亮出来，别只报"打过 N 天"的好话
-                    overview?.let { o ->
-                        if (o.expectedDays > 1) {
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                "完成率 ${o.rate}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (o.rate >= 80) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.error
-                            )
-                        }
+                    if (effExpected > 1) {
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "完成率 ${effRate}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (effRate >= 80) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error
+                        )
                     }
                     if (missed > 0) {
                         Spacer(Modifier.width(10.dp))
@@ -1914,7 +2021,7 @@ private fun TodoRow(
                 .padding(start = 12.dp, end = 14.dp, bottom = 8.dp)
         ) {
             Text(
-                if (expanded) "收起明细" else "展开哪几天没完成",
+                if (expanded) "收起" else "打开",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary
@@ -1928,9 +2035,15 @@ private fun TodoRow(
             Spacer(Modifier.weight(1f))
             Text(
                 // 按时数用 state == DONE 而不是 checked && !late：PENDING（今天）虽然"没欠"，
-                // 但它还没打卡，算进"按时"会让今天白送一天满分
-                "共 ${ledger.size} 天 · 按时 ${ledger.count { it.state == CheckinDay.DONE }} · " +
-                    "补交 ${late} · 未完成 ${missed}",
+                // 但它还没打卡，算进"按时"会让今天白送一天满分。
+                // 2026-12-02：共 N 天含今天的 PENDING，但分类此前只列 按时/补交/未完成，
+                // 导致「共6天≠2+2+1」看着对不上——补上「今天待打」把总数对齐。
+                run {
+                    val pending = ledger.count { it.state == CheckinDay.PENDING }
+                    "共 ${ledger.size} 天 · 按时 ${ledger.count { it.state == CheckinDay.DONE }} · " +
+                        "补交 $late · 未完成 $missed" +
+                        if (pending > 0) " · 今天待打 $pending" else ""
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1972,6 +2085,58 @@ private fun TodoRow(
             }
         }
     }
+    }
+}
+
+/** 2026-12-03：percent 习惯「某天」的简化编辑弹窗——只设当天进度%、保存即算完成、可撤销这天。不走补交/数据记录那套。 */
+@androidx.compose.runtime.Composable
+private fun PercentDaySheet(
+    todo: Todo,
+    day: java.time.LocalDate,
+    initialPercent: Int,
+    isDone: Boolean,
+    onSave: (Int) -> Unit,
+    onUndo: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var v by remember { mutableStateOf(initialPercent.coerceIn(0, 100)) }
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        contentWindowInsets = { WindowInsets.navigationBars }
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
+            Text(todo.title, style = MaterialTheme.typography.titleMedium,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+            Text(
+                "${day.monthValue}月${day.dayOfMonth}日 · 设置当天进度",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+            )
+            Text(
+                "$v%",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.align(androidx.compose.ui.Alignment.CenterHorizontally)
+            )
+            androidx.compose.material3.Slider(
+                value = v.toFloat(),
+                onValueChange = { v = it.toInt().coerceIn(0, 100) },
+                valueRange = 0f..100f,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                if (isDone) androidx.compose.material3.TextButton(onClick = onUndo) { Text("撤销这天") }
+                Spacer(Modifier.weight(1f))
+                androidx.compose.material3.Button(onClick = { onSave(v) }, enabled = v > 0) {
+                    Text("保存 · 算完成")
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
     }
 }
 

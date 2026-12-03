@@ -81,23 +81,51 @@ class LauncherNightIconTest {
     }
 
     @Test
-    fun `启停顺序必须先启用新档再禁用旧档`() {
+    fun `apply 只启用目标 清理拆到 reconcile 且必须先有真实运行别名`() {
         val app = src("PlanabilityApp.kt")
-        val body = app
+        val applyBody = app
             .substringAfter("fun apply(context: Context, theme: ThemeConfig")
-            .substringBefore("/** 从 PackageManager 读回")
+            .substringBefore("fun reconcile")
         assertTrue(
             "apply() 里没有启用目标档的调用",
-            body.contains("COMPONENT_ENABLED_STATE_ENABLED")
+            applyBody.contains("COMPONENT_ENABLED_STATE_ENABLED")
+        )
+        // 2026-11-27 偶发闪退根修：apply 在拿到真实运行别名（MainActivity 上报）之前
+        // **不许 disable 任何别名**——上轮切换会遗留两个 ENABLED，早期猜别名会把
+        // 真承载当前 task 的那个禁掉（task vanished 闪退，a88d7478 只堵了一半）。
+        assertTrue(
+            "apply() 在无可信运行别名时必须跳过清理（protect==null 只 enable）",
+            applyBody.contains("if (protect == null)")
         )
         assertTrue(
-            "apply() 里没有禁用旧档的调用",
-            body.contains("COMPONENT_ENABLED_STATE_DISABLED")
+            "reconcile 必须存在（上报后安全收陈旧）",
+            app.contains("fun reconcile(context: Context)")
+        )
+        val recBody = app
+            .substringAfter("fun reconcile(context: Context)")
+            .substringBefore("private val DAY_ICONS")
+        assertTrue(
+            "reconcile 必须先取保护名单再动 PackageManager",
+            recBody.contains("protectedAlias ?: return")
+        )
+        // 真实运行别名来自 Activity 上报（系统视角），不许再猜
+        assertTrue(
+            "必须有 noteRunningComponent 上报入口（不许再用 PackageManager 猜运行别名）",
+            app.contains("fun noteRunningComponent") &&
+                !app.contains("enabledComponent(")
+        )
+    }
+
+    @Test
+    fun `MainActivity 必须上报真实运行别名并触发 reconcile`() {
+        val main = src("MainActivity.kt")
+        assertTrue(
+            "MainActivity.onCreate 必须上报 componentName（alias 启动时返回 alias 本身）",
+            main.contains("LauncherNightIcon.noteRunningComponent(componentName.className)")
         )
         assertTrue(
-            "启停顺序写反了——必须先启用新的再禁用旧的，中间不能出现零图标",
-            body.indexOf("COMPONENT_ENABLED_STATE_ENABLED") <
-                body.indexOf("COMPONENT_ENABLED_STATE_DISABLED")
+            "MainActivity.onCreate 必须触发 reconcile 收陈旧",
+            main.contains("LauncherNightIcon.reconcile(this)")
         )
     }
 

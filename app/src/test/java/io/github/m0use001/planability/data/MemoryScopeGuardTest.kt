@@ -39,9 +39,13 @@ class MemoryScopeGuardTest {
     @Test
     fun `迁移 56_57 必须存在并换掉两个旧索引`() {
         val db = source("src/main/java/io/github/m0use001/planability/data/AppDatabase.kt")
-        assertTrue("DB 版本必须升到 57", db.contains("version = 57"))
+        // v58 起版本号继续前推——这里只钉「56_57 这一笔还在、且版本不低于 57」，
+        // 否则每加一个迁移都要回来改这行（它守的是记忆隔离，不是版本号本身）。
+        val ver = Regex("version = (\\d+)").find(db)?.groupValues?.get(1)?.toIntOrNull()
+        assertTrue("DB 版本必须不低于 57（实际 $ver）", ver != null && ver >= 57)
         assertTrue("必须有 MIGRATION_56_57 定义", db.contains("MIGRATION_56_57 = object"))
-        assertTrue("迁移必须挂进 addMigrations", db.contains(", MIGRATION_56_57)"))
+        // 链尾后面还会继续加迁移（v58 起），所以不能断言 `, MIGRATION_56_57)` 的闭合
+        assertTrue("迁移必须挂进 addMigrations", db.contains(", MIGRATION_56_57"))
         for (idx in listOf("`index_memories_name_projectId`", "`index_memory_scenes_name_projectId`")) {
             assertTrue("迁移必须创建 $idx（与 Room 注解默认名一致，否则启动 schema 校验崩）", db.contains(idx))
         }

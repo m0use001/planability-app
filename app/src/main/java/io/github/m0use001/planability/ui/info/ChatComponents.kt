@@ -137,10 +137,17 @@ sealed class ChatSegment {    /** 常规 markdown 文本段 */
 
     /** 内嵌组件卡（type ∈ ChatComp.TYPES） */
     data class Card(val type: String, val json: JSONObject) : ChatSegment()
+
+    /** 原文组件卡（```html / ```svg）：围栏正文是整份文档，不是 JSON——
+     *  模型写 HTML/SVG 时要转义成长 JSON 字符串几乎必翻车，原文围栏零转义成本。 */
+    data class RawCard(val type: String, val body: String) : ChatSegment()
 }
 
 object ChatComp {
-    val TYPES = setOf("plan", "qa", "schedule", "checklist", "file")
+    val TYPES = setOf("plan", "qa", "schedule", "checklist", "file", "image", "html", "svg")
+
+    /** 原文型组件：解析时不做 JSON 修复/止损，整段围栏正文即卡片内容 */
+    val RAW_TYPES = setOf("html", "svg")
 
     /**
      * 自定义选项的哨兵值。
@@ -193,6 +200,12 @@ object ChatComp {
                     inline = inline.removeSuffix("```").trim(); closedInline = true
                 }
                 if (closedInline) {
+                    if (fenceName in RAW_TYPES) {
+                        flush()
+                        out += ChatSegment.RawCard(fenceName, inline)
+                        i++
+                        continue
+                    }
                     val j = looseJsonObject(inline)
                     if (j != null) {
                         flush()
@@ -233,9 +246,20 @@ object ChatComp {
                     // 只在候选以 } 结尾时才试解析，避免每行都解析一遍（O(n^2)）。
                     // 注意要 trimEnd：body 每行都 append('\n')，直接看 body.last() 永远是换行符。
                     val cand = body.toString().trimEnd()
-                    if (cand.isNotEmpty() && cand.endsWith("}")) {
+                    if (fenceName !in RAW_TYPES && cand.isNotEmpty() && cand.endsWith("}")) {
                         if (looseJsonObject(cand) != null) { jsonOk = true; break }
                     }
+                }
+                // 原文型组件：读到闭合围栏即成卡；没有 JSON 止损（正文不是 JSON），
+                // 未闭合时整段回落为文本（流式期间按普通代码块显示）。
+                if (fenceName in RAW_TYPES) {
+                    if (closed) {
+                        flush()
+                        out += ChatSegment.RawCard(fenceName, body.toString().trimEnd('\n'))
+                    } else {
+                        buf.append(trimmed).append('\n').append(body)
+                    }
+                    continue
                 }
                 if (closed || jsonOk) {
                     val json = looseJsonObject(body.toString())
@@ -497,7 +521,7 @@ private fun StaleHint() {
 }
 
 @Composable
-private fun CompCard(
+internal fun CompCard(
     icon: ImageVector,
     label: String,
     status: String?,

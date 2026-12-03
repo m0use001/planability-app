@@ -47,6 +47,8 @@ const WHERE_ALLOWED: Record<CollectionName, readonly (keyof Where)[]> = {
 	memory_scenes: [],
 	memory_persona: [],
 	memory_evidence: [],
+	// dump v3（计划整合 P1）：计划按 project 过滤（与 schedules/todos 同口径）
+	plans: ['project'],
 };
 
 const TOP_KEYS = ['collection', 'where', 'order', 'limit'] as const;
@@ -186,11 +188,19 @@ function toRow(e: Entity, coll: CollectionName): ListCardRow {
 	const id = String(r.id ?? '');
 	switch (coll) {
 		case 'schedules':
-			return { id, label: s(r.title) ?? '(未命名日程)', detail: s(r.note), when: s(r.startIso) ?? s(r.date) };
-		case 'todos':
+			return { id, label: s(r.title) ?? '(未命名日程)', detail: s(r.note), when: s(r.startIso) ?? s(r.date) };		case 'todos':
 			return { id, label: s(r.title) ?? '(未命名待办)', when: [s(r.date), s(r.time)].filter(Boolean).join(' ') || undefined };
 		case 'notes':
 			return { id, label: s(r.title) ?? '(无标题)', detail: clip(s(r.body), 80) };
+		case 'plans':
+			// dump v3（计划整合 P1）：PC 端只读展示——title 主标签、goal 是意图说明；
+			// done/archived 必须可见（归档即墓碑，但列表里分不清会误导），拼进 detail。
+			// when 不放：Plan 结构上没有起止时间（无时间计划支持），编造一个就是撒谎。
+			{
+				const st = r.status === 'done' ? '已完成' : (r.status === 'archived' ? '已归档' : undefined);
+				const goal = clip(s(r.goal), 80);
+				return { id, label: s(r.title) ?? '(未命名计划)', detail: [st, goal].filter(Boolean).join(' · ') || undefined };
+			}
 		case 'memories':
 			return { id, label: s(r.name) ?? '(未命名记忆)', detail: s(r.description) };
 		case 'notebooks':

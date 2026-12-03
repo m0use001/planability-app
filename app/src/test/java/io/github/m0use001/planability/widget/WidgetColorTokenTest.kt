@@ -97,22 +97,15 @@ class WidgetColorTokenTest {
     @Test
     fun `heroNumber 一路能传到位图组件`() {
         // Colors 构造参数 → artColors 填充 → 今日数据消费
+        // artColors 原在 TodayWidget.kt（已随「今日/多天总览」两组件删除），迁入 WidgetArt.kt
+        val wa = source("io/github/m0use001/planability/widget/WidgetArt.kt")
         assertTrue(
             "WidgetArt.Colors 应带 heroNumber 字段",
-            source("io/github/m0use001/planability/widget/WidgetArt.kt").contains("val heroNumber: Int = 0")
+            wa.contains("val heroNumber: Int = 0")
         )
         assertTrue(
             "artColors 应把 heroNumberColor 塞进 Colors",
-            source("io/github/m0use001/planability/widget/TodayWidget.kt").contains("heroNumber = p.heroNumberColor.toArgb()")
+            wa.contains("heroNumber = p.heroNumberColor.toArgb()")
         )
-    }
-
-    @Test
-    fun `多天总览的布局缓存不因新字段崩`() {
-        // RangeWidget 把 Colors 序列化进 SharedPreferences；加字段必须用带默认值的读法，
-        // 否则老缓存（12 项）反序列化直接抛异常 → 组件白屏
-        val rw = source("io/github/m0use001/planability/widget/RangeWidget.kt")
-        assertTrue("heroNumber 写入缓存", rw.contains("colors.heroNumber"))
-        assertTrue("旧缓存用 optInt 兜底（不能裸 getInt）", rw.contains("a.optInt(12, 0)"))
     }
 }

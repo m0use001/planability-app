@@ -259,9 +259,13 @@ fun CheckinDayList(
                     modifier = Modifier.padding(end = 8.dp)
                 )
                 Text(
-                    // PENDING 不写百分数：它还没进分母，写"0%"会被读成"这天我欠了"
+                    // 2026-12-02：percent 习惯显示那天**真实进度%**（与首页同一真相、两处一致）；
+                    // 只有没开百分比的习惯才退回「迟到信用分」。PENDING/MISSED 不写百分数。
                     if (d.state == CheckinDay.MISSED || d.state == CheckinDay.PENDING) tag
-                    else tag + " · ${d.credit}%" + (if (d.late) " · 迟${d.delayDays}天" else ""),
+                    else {
+                        val pct = d.percent?.let { "$it%" } ?: "${d.credit}%"
+                        tag + " · " + pct + (if (d.late) " · 迟${d.delayDays}天" else "")
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = color

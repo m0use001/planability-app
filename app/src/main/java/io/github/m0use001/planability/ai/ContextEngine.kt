@@ -215,17 +215,84 @@ object ContextEngine {
                 chips += chipItem("schedule", "日程（今天+明天）", lines.joinToString("\n"))
             }
         }
-        // 待办（未完成，按日期近排序）
+        // 待办（今天未完成）—— 2026-12-02 根治：走实例单源（含当天重复习惯实例），不再读模板行锚点日期
         runCatching {
-            val todos = Graph.plan.activeTodos()
-                .filter { it.date > 0 }
-                .sortedBy { it.date }
+            val todos = Graph.plan.todosOfDay(AppTime.dayKey(AppTime.today()))
+                .filter { !it.done }
+                .sortedBy { it.due }
             if (todos.isNotEmpty()) {
                 val lines = todos.take(20).map { t ->
-                    val d = t.date.toLocalDate().let { "${it.monthValue}/${it.dayOfMonth}" }
-                    "$d ${t.title}" + if (t.priority == 0) "（高优先）" else ""
+                    t.title + if (t.priority == 0) "（高优先）" else ""
                 }
-                chips += chipItem("todos", "待办（未完成）", lines.joinToString("\n"))
+                chips += chipItem("todos", "待办（今天未完成）", lines.joinToString("\n"))
+            }
+        }
+        // v59（2026-11-28 计划整合 P1）：当前专项计划 —— AI 的「这个会话在推哪份计划、
+        // 现在是哪一版、最近谁改了什么」权威视图。revision + 最近变更（含 actor=user 的
+        // UI 手动修改）让模型不必让用户重新解释「我改了什么」。只列前 20 条待办/10 条日程。
+        runCatching {
+            val plan = if (session.activePlanId > 0) Graph.plan.planById(session.activePlanId) else null
+            if (plan != null) {
+                val todos = Graph.plan.planTodosOf(plan.id)
+                val schedules = Graph.plan.planSchedulesOf(plan.id)
+                val changes = Graph.plan.planChangesOf(plan.id, 3)
+                val sb = StringBuilder()
+                sb.append("计划#").append(plan.id).append("「").append(plan.title).append("」")
+                    .append("（rev=").append(plan.revision).append("）")
+                if (plan.goal.isNotBlank()) sb.append("\n目标：").append(plan.goal)
+                todos.take(20).forEach { t ->
+                    val d = if (t.date > 0) t.date.toLocalDate().let { "${it.monthValue}/${it.dayOfMonth}" } else "无日期"
+                    sb.append("\n待办#").append(t.id).append("「").append(t.title).append("」 ").append(d)
+                        .append(io.github.m0use001.planability.ai.ptl.PlanTools.todoRepeatText(t))
+                        .append(if (t.supervisionEnabled) " [监督]" else "")
+                        .append(if (t.done) " [已完成]" else "")
+                }
+                if (todos.size > 20) sb.append("\n…还有 ").append(todos.size - 20).append(" 条待办（plan_query 看全量）")
+                schedules.take(10).forEach { s ->
+                    val d = s.start.toLocalDate().let { "${it.monthValue}/${it.dayOfMonth}" }
+                    sb.append("\n日程#").append(s.id).append("「").append(s.title).append("」 ")
+                        .append(d).append(" ").append(AppTime.millisToTime(s.start))
+                }
+                if (schedules.size > 10) sb.append("\n…还有 ").append(schedules.size - 10).append(" 条日程")
+                changes.forEach { c ->
+                    sb.append("\n变更[").append(c.actor).append("] ").append(c.summary)
+                        .append("（rev ").append(c.baseRevision).append("→").append(c.newRevision).append("）")
+                }
+                chips += chipItem("active_plan", "当前专项计划", sb.toString())
+            }
+        }
+        // v58（2026-11-28 计划整合 P0）：本会话创建并已入库的计划项 —— AI 的「我刚建了什么」
+        // 权威视图。v58 起草稿入库回写 importedEntityId/importedEntityType，这里按真实表 id
+        // 回读**当前**状态（改期/改重复/删了都如实反映），模型改计划直接用这些编号，
+        // 不再按标题全局猜、也不会对已删条目瞎改。只列最近 12 条防刷屏。
+        runCatching {
+            if (sessionId > 0) {
+                val imported = Graph.info.importedItems()
+                    .filter { it.originSessionId == sessionId && it.importedEntityId > 0 }
+                    .sortedByDescending { it.createdAt }
+                    .take(12)
+                val lines = imported.mapNotNull { p ->
+                    when (p.importedEntityType) {
+                        "todo" -> Graph.plan.todoById(p.importedEntityId)?.let { t ->
+                            val d = if (t.date > 0) t.date.toLocalDate().let { "${it.monthValue}/${it.dayOfMonth}" } else "无日期"
+                            "待办 id=" + t.id + "「" + t.title + "」 " + d +
+                                io.github.m0use001.planability.ai.ptl.PlanTools.todoRepeatText(t) +
+                                (if (t.supervisionEnabled) " [监督]" else "")
+                        }
+                        "schedule" -> Graph.plan.scheduleById(p.importedEntityId)?.let { s ->
+                            val d = s.start.toLocalDate().let { "${it.monthValue}/${it.dayOfMonth}" }
+                            "日程 id=" + s.id + "「" + s.title + "」 " + d + " " +
+                                AppTime.millisToTime(s.start) + "-" + AppTime.millisToTime(s.end)
+                        }
+                        else -> null
+                    }
+                }
+                if (lines.isNotEmpty()) {
+                    chips += chipItem(
+                        "session_plan", "本会话已安排的计划",
+                        lines.joinToString("\n") + "\n（修改这些项直接用上面的编号调 todo_edit/schedule_update；别按标题重建）"
+                    )
+                }
             }
         }
         // v22：打卡数据记录 —— 用户在待办里记的每次打卡载荷（早餐时间、体重、次数…）。
@@ -397,6 +464,11 @@ object ContextEngine {
                 // P0-1（2026-11-10 审计两次动态复现）：弱模型把「草稿 #N」当 todos 表 id 调 todo_edit，
                 // 把无关待办整条改掉。这里与 ToolDefs 描述双保险钉死 id 来源。
                 .append("改/删待办或日程时，id 必须来自 todo_query/schedule_query 返回的「编号 N」（data_history 列出的编号同样可用）——草稿编号不是 id，草稿要用 pending_commit 入库后才有真实 id。")
+                // v58（计划整合 P0）：入库回执与本会话计划 chip 都带真实 id——两处都指给模型
+                .append("pending_commit 入库成功的返回会带真实 id；上下文「本会话已安排的计划」里也列着本会话创建过的条目及其当前 id——改这些项优先用那里的编号。")
+                // v59（计划整合 P1）：专项计划的使用规则——一组安排必须归组、改前必查版本
+                .append("围绕一个目标做**一组**安排（备考/减脂/项目冲刺等）时：先 plan_create 建专项计划，再用 plan_patch 批量添加与修改（一次审批覆盖整组变更）；改计划前必须 plan_query 拿当前 revision 与各条目真实 id，plan_patch 带 base_revision 执行。")
+                .append("上下文「当前专项计划」里的 revision 与最近变更就是最新事实——用户可能在 UI 里刚改过（变更里 actor=user），你不需要让用户重新解释改了什么，直接基于当前状态继续。")
                 // 2026-11-12（◆ 实录）：模型拿 data_history（数主记录条数）答「我的课表」，
                 // 得出「没有每周重复课程」的错误结论还向用户断言没有精确查询工具——其实
                 // timeline_query 就是（重复日程展开成当天实例）。这里钉死精确查询的口径。
@@ -450,7 +522,7 @@ object ContextEngine {
         if (card.scaffoldComponents) {
         sb.append("\n\n【内嵌组件协议】回答适合结构化展示时，输出独立的完整围栏块（语言槽写组件名，正文为合法 JSON，围栏前后各留一个空行）：")
                 // v19.11：实测模型把 qa 当成工具名去调用（报「未知工具 qa」），这里明确「写在正文里、不是工具」
-                .append("\n注意：以下是【正文里的文本块】，不是工具调用——不要用 plan/qa/schedule/checklist/file 当作工具名发起函数调用。")
+                .append("\n注意：以下是【正文里的文本块】，不是工具调用——不要用 plan/qa/schedule/checklist/file/image/html/svg 当作工具名发起函数调用。")
             .append("\n```plan {\"title\":\"标题\",\"goal\":\"目标\",\"steps\":[{\"name\":\"步骤名\",\"detail\":\"说明\"}],\"note\":\"备注可空\"}``` —— 多步计划/路线图/排期用（**这就是用户在工作流面板里看到的那份计划**）")
             .append("\n```qa {\"questions\":[{\"q\":\"问题\",\"options\":[\"选项A\",\"选项B\"]}]}``` —— 需要用户在明确选项中做决策时用，最多 3 题、每题 2-4 个选项")
             .append("\n```schedule {\"items\":[{\"title\":\"事件\",\"start\":\"明天 15:00\",\"end\":\"16:00\",\"location\":\"地点可空\"}]}``` —— 提出日程方案供用户一键转创建请求；应用会自动检测与既有日程的时间冲突并提示用户修改")
@@ -460,7 +532,13 @@ object ContextEngine {
             // 它常自己编一个 exports/xxx.md，而文件其实写在「项目文件/分类/」下，
             // 或者压根没调用导出工具 → 用户点开只得到"文件不存在"。
             .append("\n**没真正调用 file_export/file_list 写出这个文件，就不要输出 file 卡**——用户点了打不开，比不钓更糟。")
-            .append("\n围栏必须闭合且 JSON 合法；JSON 字符串值内的英文双引号必须写成 \\\" 或改用「」——实测有模型吐出『要\\\"好看\\\"』这种未转义内层引号，直接导致卡片解析失败。")
+            // 视觉组件卡（2026-11-27）：图片展示与可交互 HTML。html/svg 是**原文围栏**，
+            // 整份文档直接写——模型把长 HTML 塞进 JSON 字符串几乎必翻车，这里零转义。
+            .append("\n```image {\"url\":\"https://…\"} 或 {\"path\":\"exports/xxx.png\"}（可选 \"title\"）—— 需要在回答里**直接展示一张图片**时用：网络图片给 url（仅公网 http/https，内网/环回地址会被拒）；本地或已生成的图片给 path（attachments/ 或 exports/ 相对路径，**不要给 /sdcard 绝对路径**——公共存储区可能没有读取权限）")
+            .append("\n```svg 整份 SVG 文档原文``` —— 需要**生成图片**时用（函数图像、几何示意、流程图）：自己算点写矢量图，围栏内直接写 <svg …>…</svg>，**不要**套 JSON、不要写说明文字")
+            .append("\n```html 完整 HTML 文档原文``` —— 需要**可交互可视化**时用（如可拖滑块改参数的函数生成器）：全部 CSS/JS 内联在文档里，**禁止**引用外部脚本/样式/图片/CDN、禁止发起网络请求（页面在禁网禁文件的沙盒里运行），不要套 JSON")
+            .append("\nplan/qa/schedule/checklist/file/image 的围栏必须闭合且 JSON 合法；html/svg 围栏必须闭合、正文是文档原文。")
+            .append("\nJSON 字符串值内的英文双引号必须写成 \\\" 或改用「」——实测有模型吐出『要\\\"好看\\\"』这种未转义内层引号，直接导致卡片解析失败。")
             .append("\nplan 的 steps[].name 只写步骤名本身，不要自带「1 」「1. 」等序号——界面会自动编号，自带序号会出现两组数字。")
             // 2026-11-04 用户「AI 调用会话组件失败了」：deepseek-flash 会自作主张改用内部
             // DSML 标记（`<｜DSML｜ qa>…</｜DSML｜>`），用户看到一串生标记、卡片没出来。

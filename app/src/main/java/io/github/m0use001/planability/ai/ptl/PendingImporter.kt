@@ -52,6 +52,11 @@ internal object PendingImporter {
         val p = ToolExecImpls.priorityOfOrNull(a)
         var lat = 0.0; var lng = 0.0
         if (place.isNotBlank()) PlanTools.placeCoords(place)?.let { (la, ln) -> lat = la; lng = ln }
+        // v59（计划整合 P1）：草稿来源会话若绑定了专项计划，入库自动归入——
+        // 单条 todo_create/schedule_create 通道不再需要手动归组。
+        val planId = runCatching {
+            if (item.originSessionId > 0) Graph.chat.session(item.originSessionId)?.activePlanId ?: 0L else 0L
+        }.getOrDefault(0L)
 
         if (item.kind == "schedule") {
             val start = a.optString("start").takeIf { it.isNotBlank() }
@@ -72,19 +77,24 @@ internal object PendingImporter {
                     urgency = ToolExecImpls.urgencyOfOrNull(a) ?: -1,
                     lat = lat, lng = lng,
                     repeatRule = rec?.let { Recurrence.toScheduleRule(it) } ?: "",
-                    tagId = tagId
+                    tagId = tagId, planId = planId
                 )
             )
             registerUndo(sessionId, "撤销入库「$title」（删日程并还原草稿）") {
                 Graph.plan.deleteSchedule(sid)
-                runCatching { Graph.info.updatePending(item.copy(status = "pending")) }
+                runCatching {
+                    Graph.info.updatePending(item.copy(status = "pending", importedEntityId = 0, importedEntityType = ""))
+                }
             }
-            Graph.info.markPending(item.id, "imported")
+            // v58（计划整合 P0）：入库回写真实 id 到草稿——此前草稿只标 imported，
+            // 真实 id 丢弃，AI 后续只能全局查询再按标题猜（重建碎片化的直接根源）。
+            Graph.info.updatePending(item.copy(status = "imported", importedEntityId = sid, importedEntityType = "schedule"))
             val clash = clashWarning(start, realEnd, excludeTitle = title)
             return Triple(
                 sid,
                 "已入库日程「$title」：" + ToolExecImpls.fmtDay(start) + " " +
-                    AppTime.millisToTime(start) + "-" + AppTime.millisToTime(realEnd) + "，进入每日时间轴",
+                    AppTime.millisToTime(start) + "-" + AppTime.millisToTime(realEnd) +
+                    "，进入每日时间轴（日程 id=$sid，要改/删它用这个 id）",
                 clash
             )
         }
@@ -107,17 +117,33 @@ internal object PendingImporter {
             importance = p?.let { PriorityMap.importanceOf(it) } ?: -1,
             urgency = ToolExecImpls.urgencyOfOrNull(a) ?: -1,
             note = note, place = place, lat = lat, lng = lng,
-            tagId = tagId, due = due
+            tagId = tagId, due = due, planId = planId,
+            habitKey = a.optString("habit_key").trim()
         )
         if (rec != null) todo = PlanTools.todoWithRepeat(todo, rec)
+        // v58（计划整合 P0）：AI 现在可以随创建直接配监督/数据记录（supervision/record_* 参数，
+        // payload 里带过来了）——此前 AI 建完还得让用户去编辑器手动开监督，计划链断裂。
+        val (supTodo, supErr) = PlanTools.todoWithSupervision(todo, a)
+        if (supErr != null) throw IllegalArgumentException(supErr)
+        todo = supTodo
         val tid = Graph.plan.saveTodo(todo)
         registerUndo(sessionId, "撤销入库「$title」（删待办并还原草稿）") {
             Graph.plan.deleteTodo(tid)
-            runCatching { Graph.info.updatePending(item.copy(status = "pending")) }
+            runCatching {
+                Graph.info.updatePending(item.copy(status = "pending", importedEntityId = 0, importedEntityType = ""))
+            }
         }
-        Graph.info.markPending(item.id, "imported")
+        // v58（计划整合 P0）：入库回写真实 id 到草稿（同日程分支）。
+        Graph.info.updatePending(item.copy(status = "imported", importedEntityId = tid, importedEntityType = "todo"))
         val dueText = if (due > 0) " " + AppTime.millisToTime(due) else ""
-        return Triple(tid, "已入库待办「$title」 " + ToolExecImpls.fmtDay(dayKey) + dueText + "，进入每日时间轴", null)
+        val supText = if (todo.supervisionEnabled) "（已开打卡监督" +
+            (if (todo.dataRecordEnabled) "+数据记录" else "") + "）" else ""
+        return Triple(
+            tid,
+            "已入库待办「$title」 " + ToolExecImpls.fmtDay(dayKey) + dueText + supText +
+                "，进入每日时间轴（待办 id=$tid，要改/删它用这个 id）",
+            null
+        )
     }
 
     private fun registerUndo(sessionId: Long, label: String, action: suspend () -> Unit) {

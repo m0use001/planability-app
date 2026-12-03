@@ -31,8 +31,8 @@ const { Store } = require(path.join(__dirname, '..', '.test', 'src', 'main', 'st
 	// 0) PC 自己导出的 dump 必须标 v2——COLLECTIONS 已含三个 v2 集合，标 1 会让按版本分派的
 	//    消费方（含手机端未来的导入器）漏读三集合（2026-11-09 契约修正）。
 	const exported = await store.exportDump();
-	check('PC 导出 dump 标 schemaVersion=2（COLLECTIONS 已含 v2 三集合）',
-		exported.schemaVersion === 2, `实际 ${exported.schemaVersion}`);
+	check('PC 导出 dump 标 schemaVersion=3（COLLECTIONS 已含 v2 三集合 + v3 plans）',
+		exported.schemaVersion === 3, `实际 ${exported.schemaVersion}`);
 	check('PC 导出 dump 含三个 v2 集合键',
 		'memory_scenes' in exported.entity && 'memory_persona' in exported.entity && 'memory_evidence' in exported.entity);
 
@@ -44,9 +44,9 @@ const { Store } = require(path.join(__dirname, '..', '.test', 'src', 'main', 'st
 	await store.mergeDump(v1);
 	check('v1 dump 仍被接受', (await store.load('memories')).length === 1);
 
-	// 2) 未知版本必须抛错（不能半合并）
+	// 2) 未知版本必须抛错（不能半合并）——v3 已是合法版本，探针升到 4
 	let threw = false;
-	try { await store.mergeDump({ schemaVersion: 3, exportedAt: 1, entity: {} }); } catch { threw = true; }
+	try { await store.mergeDump({ schemaVersion: 4, exportedAt: 1, entity: {} }); } catch { threw = true; }
 	check('未知版本被拒绝', threw);
 
 	// 3) v2：三个集合落库；同一 (memory,messageId) 不同 id 只留一行

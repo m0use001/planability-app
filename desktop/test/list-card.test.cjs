@@ -137,6 +137,9 @@ const err = raw => { const r = normalizeListQuery(raw); return r.ok ? null : r.e
 			{ id: 'n1', title: '笔记', body: 'x'.repeat(200), updatedAt: 2 },
 			{ id: 't1', title: '待办', date: '2026-10-09', time: '09:30', updatedAt: 2 },
 			{ id: 's1', title: '会议', note: '三楼', startIso: '2026-10-09T09:00', updatedAt: 2 },
+			{ id: 'pl1', title: '考研复习', goal: '12 月前完成数学一轮', status: 'active', uid: 'u1', updatedAt: 2 },
+			{ id: 'pl2', title: '旧计划', status: 'archived', updatedAt: 2 },
+			{ id: 'plbad', status: 'active', updatedAt: 2 },
 			{ id: 'bad', updatedAt: 2 },
 		];
 		const one = async (collection, id) => {
@@ -155,6 +158,15 @@ const err = raw => { const r = normalizeListQuery(raw); return r.ok ? null : r.e
 			(await one('todos', 't1')).when === '2026-10-09 09:30');
 		check('label: a schedule prefers startIso over the bare date',
 			(await one('schedules', 's1')).when === '2026-10-09T09:00' && (await one('schedules', 's1')).detail === '三楼');
+		// dump v3：plans 只读投影——title 主标签、goal 详情、done/archived 状态可见（归档墓碑不能混进活跃里没标记）
+		check('label: a plan shows its title + goal, and NO when (Plan has no time fields — inventing one is a lie)',
+			(await one('plans', 'pl1')).label === '考研复习'
+			&& (await one('plans', 'pl1')).detail === '12 月前完成数学一轮'
+			&& (await one('plans', 'pl1')).when === undefined);
+		check('label: a plan with no goal shows undefined detail (not an empty string)',
+			(await one('plans', 'plbad')).label === '(未命名计划)' && (await one('plans', 'plbad')).detail === undefined);
+		check('label: an archived plan is marked in the detail',
+			(await one('plans', 'pl2')).label === '旧计划' && (await one('plans', 'pl2')).detail === '已归档');
 		check('label: a row with no title still renders something',
 			(await one('todos', 'bad')).label === '(未命名待办)');
 	}

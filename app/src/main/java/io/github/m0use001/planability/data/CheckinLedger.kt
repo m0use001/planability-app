@@ -47,6 +47,8 @@ object CheckinLedger {
         end: LocalDate,
         checks: Map<Long, Long>,
         records: Map<Long, CheckinRecord> = emptyMap(),
+        /** 每天的真实进度%（percentLog）。percent 习惯的「那天真相」就是它，优先于迟到信用分展示。 */
+        percents: Map<Long, Int> = emptyMap(),
         zone: ZoneId
     ): List<CheckinDay> {
         if (end.isBefore(start)) return emptyList()
@@ -63,18 +65,18 @@ object CheckinLedger {
                 // 今天单列 PENDING：不进缺卡、不进完成率分母，只在明细里显示"今天"
                 at == null && key == todayKey -> CheckinDay(
                     date = key, dayNo = i + 1, state = CheckinDay.PENDING,
-                    delayDays = 0, credit = 0, record = rec
+                    delayDays = 0, credit = 0, record = rec, percent = percents[key]
                 )
                 at == null -> CheckinDay(
                     date = key, dayNo = i + 1, state = CheckinDay.MISSED,
-                    delayDays = 0, credit = 0, record = rec
+                    delayDays = 0, credit = 0, record = rec, percent = percents[key]
                 )
                 else -> {
                     val delay = delayDays(key, at, zone)
                     CheckinDay(
                         date = key, dayNo = i + 1,
                         state = if (delay > 0) CheckinDay.LATE else CheckinDay.DONE,
-                        delayDays = delay, credit = credit(delay), record = rec
+                        delayDays = delay, credit = credit(delay), record = rec, percent = percents[key]
                     )
                 }
             }
@@ -148,7 +150,9 @@ data class CheckinDay(
     val state: String,
     val delayDays: Int,
     val credit: Int,
-    val record: CheckinRecord?
+    val record: CheckinRecord?,
+    /** 那天真实进度%（percentLog）。=null 表示该习惯没开百分比 → 用 [credit] 当完成度展示。 */
+    val percent: Int? = null
 ) {
     val checked: Boolean get() = state != MISSED
     val late: Boolean get() = state == LATE

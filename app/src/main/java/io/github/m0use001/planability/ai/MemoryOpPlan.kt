@@ -155,6 +155,8 @@ internal fun planMemoryOps(
 
     // 同作用域内同名记忆：STORE 命中它 = 覆盖（沿用旧行为，避免模型换个名字就重复一条）
     val byName = scoped.associateBy { it.name }
+    // 2026-11-27：归一化名兜底——模型把场景句当名字、每轮差一个前缀字就重复一条
+    val byNormName = scoped.groupBy { normalizeMemoryName(it.name) }.mapValues { it.value.first() }
     val hashSeen = scoped.map { it.body }.toMutableSet()
     // v45.2 B 方案：引用解析顺序 数字id → #指纹 → 名字。
     // 指纹绑定正文（抄错一位就解析不到 → 降级 STORE，无损），比语义名字可靠。
@@ -196,7 +198,7 @@ internal fun planMemoryOps(
                 if (survivor == null) {
                     // 模型指了不存在的目标：退化为 STORE，不丢内容
                     val stored = storeOrUpdate(
-                        op, byName, projectId, sessionId, now, hashSeen,
+                        op, byName, byNormName, projectId, sessionId, now, hashSeen,
                         ::guardSensitive
                     )
                     if (stored != null) {
@@ -213,8 +215,9 @@ internal fun planMemoryOps(
                     if (looksUnrelated(survivor.body, body)) {
                         diverted++
                         val filtered = byName - targets.map { it.name }.toSet()
+                        val filteredNorm = byNormName - targets.map { normalizeMemoryName(it.name) }.toSet()
                         val stored = storeOrUpdate(
-                            op, filtered, projectId, sessionId, now, hashSeen,
+                            op, filtered, filteredNorm, projectId, sessionId, now, hashSeen,
                             ::guardSensitive
                         )
                         if (stored != null) {
@@ -248,7 +251,7 @@ internal fun planMemoryOps(
             }
             else -> { // STORE
                 val stored = storeOrUpdate(
-                    op, byName, projectId, sessionId, now, hashSeen,
+                    op, byName, byNormName, projectId, sessionId, now, hashSeen,
                     ::guardSensitive
                 )
                 if (stored != null) {
@@ -278,12 +281,46 @@ private fun looksUnrelated(existingBody: String, newBody: String): Boolean {
 }
 
 /**
+ * 记忆名归一化（2026-11-27 重复噪音根修）。
+ *
+ * 整理器去重原本只认**完全同名**；但模型给"当前在做什么"这类记忆起的名字是场景句，
+ * 每轮会写成形近变体——`我在和用户做设定卡迭代` / `在和用户做设定卡迭代` /
+ * `在用户做设定迭代`——差一个前缀字就 miss，于是新开一条（真机实测 B 组三条）。
+ * 归一化剥掉这些前缀填充词与空白/标点，让变体归并到同一条。
+ *
+ * 只剥**前缀**，不动后面的实质词；纯函数，可单测。
+ */
+internal fun normalizeMemoryName(raw: String): String {
+    val trimmed = raw.trim()
+    // 按长度降序剥前缀，避免"在"先吃掉"在和用户做"的"在"
+    val prefixes = listOf(
+        "我正在和用户做", "我在和用户做", "在和用户做", "在用户做", "我正在",
+        "正在", "我在做", "我在和", "在做", "我在",
+    )
+    var s = trimmed
+    var changed = true
+    while (changed) {
+        changed = false
+        for (p in prefixes) {
+            if (s.startsWith(p) && s.length > p.length) {
+                s = s.substring(p.length); changed = true; break
+            }
+        }
+    }
+    return s.replace(Regex("[\\s_·、，,。.：:|/\\\\\"'`()（）\\[\\]【】]+"), "")
+        .lowercase()
+}
+
+/**
  * STORE 的统一出口：同名 → 覆盖更新；否则新建。
  * 返回 (写入, 是否更新已有)；返回 null 表示被敏感信息或去重拦下。
+ *
+ * 2026-11-27：同名比对先精确、再归一化（[normalizeMemoryName]）——治"差一个前缀字就重复一条"。
  */
 private fun storeOrUpdate(
     op: MemoryOp,
     byName: Map<String, MemoryEntity>,
+    byNormName: Map<String, MemoryEntity>,
     projectId: Long,
     sessionId: Long,
     now: Long,
@@ -293,7 +330,7 @@ private fun storeOrUpdate(
     if (op.body.isBlank()) return null
     if (!guardSensitive(op.body)) return null
     if (!hashSeen.add(op.body)) return null // 完全重复
-    val sameName = byName[op.name]
+    val sameName = byName[op.name] ?: byNormName[normalizeMemoryName(op.name)]
     if (sameName != null) {
         val merged = sameName.copy(
             description = op.description.ifBlank { sameName.description },

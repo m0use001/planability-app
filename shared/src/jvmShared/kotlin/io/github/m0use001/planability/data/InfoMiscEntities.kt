@@ -64,7 +64,13 @@ data class PendingItem(
     /** v54：入库用的完整参数（JSON，通常是创建工具的原始 args）。
      *  普通会话的 todo_create/schedule_create 现在产出草稿，确认入库时按 payload
      *  忠实重建（重复/优先级/标签全保留），而不是只靠 timeText 猜。 */
-    val payload: String = ""
+    val payload: String = "",
+    /** v58（2026-11-28 计划整合 P0）：入库产生的正式实体 id（todos/schedules 表）。
+     *  v54 之前入库后草稿里不留真实 id——AI 只能重新全局查询再按标题猜，这是
+     *  「AI 重建计划碎片化」的直接根源之一。撤销入库时清零。 */
+    val importedEntityId: Long = 0,
+    /** v58：入库实体的类型，"todo" / "schedule"；未入库 = "" */
+    val importedEntityType: String = ""
 )
 
 /** 周小结生成记录 */

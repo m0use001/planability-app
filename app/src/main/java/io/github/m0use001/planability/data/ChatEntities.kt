@@ -73,6 +73,12 @@ class ChatRepo(private val db: AppDatabase, private val version: MutableVersion)
         version.bump()
     }
 
+    /** v59（计划整合 P1）：绑定/解绑专项计划（0=解绑；计划与任务本身都保留） */
+    suspend fun setActivePlan(id: Long, planId: Long) {
+        dao.setActivePlan(id, planId)
+        version.bump()
+    }
+
     /** v56：会话级联网开关（四象限的一半） */
     suspend fun setSessionWebSearch(id: Long, v: String) {
         dao.setSessionWebSearch(id, v)

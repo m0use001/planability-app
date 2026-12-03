@@ -62,7 +62,11 @@ class SchemaRoundtripGateTest {
         val db = buildDb()
         try {
             val c = db.openHelper.writableDatabase.query("PRAGMA user_version")
-            c.use { assertTrue("user_version 应为 57", it.moveToFirst() && it.getInt(0) == 57) }
+            // v58 起版本继续前推：断言「不低于 57」——本门守的是建库结构与 dump 集合，不是版本字面量
+            c.use {
+                val ver = if (it.moveToFirst()) it.getInt(0) else -1
+                assertTrue("user_version 应不低于 57（实际 $ver）", ver >= 57)
+            }
             val objs = sqliteObjects(db)
             val tables = objs.filter { it.first == "table" }.map { it.second }.toSet()
             val triggers = objs.filter { it.first == "trigger" }.map { it.second }

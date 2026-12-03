@@ -381,15 +381,29 @@ object LauncherNightIcon {
     private var lastComponent: String? = null
 
     /**
-     * 本进程**启动时正在运行的那个别名**（= 当前任务 base-intent 的 LauncherPalN）。
+     * 本进程**真实正在运行的那个别名**（= 当前任务 base Activity 的组件，MainActivity
+     * 在 onCreate 里经 [noteRunningComponent] 上报）。
      *
      * 绝不能 disable 它：当前前台 Activity 的组件就是它，`setComponentEnabledSetting(DISABLED)`
      * 会让系统把用该别名启动的当前 Activity/task 一起销毁（ColorOS 必现）——这正是
      * 「换配色闪退」的根因（14:25 日志：Changing launch component + LauncherPal3Night task
-     * vanished / ActivityRecord destroyed，且无 Java FATAL）。运行中的别名留着，等下次
-     * 冷启动（那时进程以新别名启动、旧别名不再承载当前任务）再收掉，避免任务被自杀。
+     * vanished / ActivityRecord destroyed，且无 Java FATAL）。
+     *
+     * 2026-11-27 偶发闪退根修：a88d7478 用「PackageManager 里第一个 ENABLED 的别名」
+     * **猜**运行别名——但上一轮切换会遗留两个 ENABLED（被保护的运行别名 + 上轮目标），
+     * 冷启动后启动器可能用其中**任何一个**启动本进程；猜错（遍历序 ≠ 实际承载者）时，
+     * 本轮 apply 就会把真承载者 disable → task 销毁 → **偶发**闪退。现在改由 Activity
+     * 上报 `getComponentName()`（系统给的、以 alias 启动时返回 alias 本身），不猜。
+     * 上报到达之前的 apply **只 enable 目标、不做 disable 清理**（此时收陈旧不安全），
+     * 清理由 [reconcile] 在上报之后执行。
      */
+    @Volatile
     private var protectedAlias: String? = null
+
+    /** MainActivity 在 onCreate 上报：本进程当前任务的真实承载别名（系统视角，不猜）。 */
+    fun noteRunningComponent(name: String) {
+        if (name.startsWith("io.github.m0use001.planability.LauncherPal")) protectedAlias = name
+    }
 
     /** 读当前设置里的配色，跟系统明暗一起算；开机广播 / 巡检走这条（会补读一次设置）。 */
     suspend fun apply(context: Context) {
@@ -399,8 +413,6 @@ object LauncherNightIcon {
 
     fun apply(context: Context, theme: ThemeConfig, night: Boolean = isNight(context)) {
         val pm = context.packageManager
-        // 首次调用（进程内）时，此刻被启用的别名 = 启动器启动当前任务用的别名 = 运行中的别名
-        if (protectedAlias == null) protectedAlias = runCatching { enabledComponent(pm, context) }.getOrNull()
         val target = componentName(paletteIndexOf(theme), night)
         val current = lastComponent ?: protectedAlias
         if (current == target) {
@@ -414,9 +426,15 @@ object LauncherNightIcon {
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                 PackageManager.DONT_KILL_APP
             )
-            // 再禁用所有【非目标、且非运行中】的已启用别名——清陈旧但绝不碰运行中的那个，
-            // 否则会把自己的当前 task 销毁（换配色闪退）。运行中的别名留到下次冷启动再收。
+            // 再禁用陈旧别名——**只在已拿到真实运行别名之后**（MainActivity 上报）。
+            // 早期路径（Application.onCreate 的首次 apply，先于 Activity 创建）没有
+            // 可信的运行别名，此时 disable 谁都可能误杀承载当前 task 的那个（偶发闪退），
+            // 清理交给 [reconcile]（MainActivity onCreate 上报后补收）。
             val protect = protectedAlias
+            if (protect == null) {
+                lastComponent = target
+                return
+            }
             for (p in 0 until PALETTE_COUNT) {
                 for (n in booleanArrayOf(false, true)) {
                     val name = componentName(p, n)
@@ -436,16 +454,32 @@ object LauncherNightIcon {
         lastComponent = target
     }
 
-    /** 从 PackageManager 读回现在生效的是哪个 alias（清单默认 pal0_day）。 */
-    private fun enabledComponent(pm: PackageManager, context: Context): String {
-        for (p in 0 until PALETTE_COUNT) {
-            for (night in booleanArrayOf(false, true)) {
-                val name = componentName(p, night)
-                val st = pm.getComponentEnabledSetting(ComponentName(context, name))
-                if (st == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) return name
+    /**
+     * 收陈旧别名（2026-11-27 拆出）：disable 所有「非运行中」的 ENABLED 别名。
+     *
+     * 调用时机 = MainActivity onCreate 上报真实运行别名之后（此时保护名单可信，
+     * 清理绝不伤当前 task）。早期 apply（无上报）不再承担清理——那是偶发闪退的口子。
+     * 幂等：无陈旧项时零写入。
+     */
+    fun reconcile(context: Context) {
+        val pm = context.packageManager
+        val protect = protectedAlias ?: return
+        runCatching {
+            for (p in 0 until PALETTE_COUNT) {
+                for (n in booleanArrayOf(false, true)) {
+                    val name = componentName(p, n)
+                    if (name == protect) continue
+                    if (pm.getComponentEnabledSetting(ComponentName(context, name)) ==
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    ) {
+                        pm.setComponentEnabledSetting(
+                            ComponentName(context, name),
+                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                            PackageManager.DONT_KILL_APP
+                        )
+                    }
+                }
             }
         }
-        // 没被显式改过 → 跟随清单默认（pal0_day 是唯一 enabled=true 的）
-        return defaultComponentName()
     }
 }

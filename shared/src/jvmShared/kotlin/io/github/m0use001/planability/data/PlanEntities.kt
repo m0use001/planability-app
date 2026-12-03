@@ -50,7 +50,9 @@ data class Schedule(
     // v21：真实创建/修改时刻。v19.14 之前日程没有这两列，PhoneDump 只能用可推导的稳定时间占位，
     // 结果 PC 侧的改动会在手机下次导出时被覆盖（mtime + updatedAt 合并必败）。
     val createdAt: Long = 0,
-    val updatedAt: Long = 0
+    val updatedAt: Long = 0,
+    /** v59（计划整合 P1）：所属专项计划（0=不属于任何计划；计划归档只解绑不删日程） */
+    val planId: Long = 0
 )
 
 /** 待办：支持重复频率、常驻、打卡监督 */
@@ -119,7 +121,12 @@ data class Todo(
     val labels: String = "",
     // v21：同 Schedule，真实创建/修改时刻，理由见上
     val createdAt: Long = 0,
-    val updatedAt: Long = 0
+    val updatedAt: Long = 0,
+    /** v59（计划整合 P1）：所属专项计划（0=不属于任何计划；计划归档只解绑不删待办） */
+    val planId: Long = 0,
+    /** v60（计划整合 P2）：习惯身份。同一习惯的多个 Todo 段共享同一 key（如重建前后的
+     *  两段「背单词」），打卡统计按 key 跨段聚合，历史流水不动。空=非习惯/未归组。 */
+    val habitKey: String = ""
 )
 
 /** 打卡监督记录（待办 id + 日期 + 实际打卡时刻） */

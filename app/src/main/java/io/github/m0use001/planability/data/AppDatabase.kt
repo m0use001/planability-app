@@ -42,7 +42,9 @@ import kotlinx.coroutines.launch
         // v51：语义检索的笔记向量（模型按需下载，没下载时这张表为空）
         NoteEmbedding::class,
         // v55：智能体卡挂载的世界书（assistants.card / chat_sessions.authorNote 同版新增）
-        LoreEntry::class
+        LoreEntry::class,
+        // v59：计划整合 P1——轻量专项计划与变更流水（不恢复 v38 的复杂长期计划模块）
+        Plan::class, PlanChange::class
     ],
     // M5：实体/DAO 真源已迁 `:shared`（同 package，Room KSP 从 classpath 解析）；
     // @Database 声明式清单与迁移/Graph 仍留 app（构造与升级路径属 Android 侧）。
@@ -59,12 +61,20 @@ import kotlinx.coroutines.launch
     // v56：会话级联网开关 chat_sessions.webSearch（'' 跟随全局 / '1' 强制联网 / '0' 强制不联网）
     // v57：记忆项目隔离——memories/memory_scenes 唯一索引从 (name) 改 (name, projectId)，
     //      跨项目同名不再互相覆盖/灌入（2026-11-21 小说助理串味审计，见 MIGRATION_56_57）
-    version = 57,
+    // v58：pending_items 加 importedEntityId/importedEntityType（计划整合 P0：草稿入库
+    //      回写真实实体 id，AI 不再按标题全局猜；见 MIGRATION_57_58）
+    // v59：计划整合 P1——新建 plans/plan_changes；todos/schedules 加 planId；
+    //      chat_sessions 加 activePlanId（见 MIGRATION_58_59）
+    // v60：计划整合 P2——todos 加 habitKey（习惯身份，跨段聚合打卡统计）
+    version = 60,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun scheduleDao(): ScheduleDao
     abstract fun todoDao(): TodoDao
+    /** v59（计划整合 P1）：专项计划与变更流水 */
+    abstract fun planDao(): PlanDao
+    abstract fun planChangeDao(): PlanChangeDao
     abstract fun supervisionDao(): SupervisionDao
     abstract fun checkinDao(): CheckinDao
     abstract fun percentLogDao(): TodoPercentLogDao
@@ -156,7 +166,7 @@ object Graph {
         if (::db.isInitialized) return
         appContext = context.applicationContext
         db = Room.databaseBuilder(context, AppDatabase::class.java, "planability.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34, MIGRATION_34_35, MIGRATION_35_36, MIGRATION_36_37, MIGRATION_37_38, MIGRATION_38_39, MIGRATION_39_40, MIGRATION_40_41, MIGRATION_41_42, MIGRATION_42_43, MIGRATION_43_44, MIGRATION_44_45, MIGRATION_45_46, MIGRATION_46_47, MIGRATION_47_48, MIGRATION_48_49, MIGRATION_49_50, MIGRATION_50_51, MIGRATION_51_52, MIGRATION_52_53, MIGRATION_53_54, MIGRATION_54_55, MIGRATION_55_56, MIGRATION_56_57)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34, MIGRATION_34_35, MIGRATION_35_36, MIGRATION_36_37, MIGRATION_37_38, MIGRATION_38_39, MIGRATION_39_40, MIGRATION_40_41, MIGRATION_41_42, MIGRATION_42_43, MIGRATION_43_44, MIGRATION_44_45, MIGRATION_45_46, MIGRATION_46_47, MIGRATION_47_48, MIGRATION_48_49, MIGRATION_49_50, MIGRATION_50_51, MIGRATION_51_52, MIGRATION_52_53, MIGRATION_53_54, MIGRATION_54_55, MIGRATION_55_56, MIGRATION_56_57, MIGRATION_57_58, MIGRATION_58_59, MIGRATION_59_60)
         .build()
         settings = SettingsRepo(db.settingsDao())
         plan = PlanRepo(db, dataVersion, appScope)
@@ -1148,6 +1158,72 @@ private val MIGRATION_56_57 = object : androidx.room.migration.Migration(56, 57)
             "CREATE UNIQUE INDEX IF NOT EXISTS `index_memory_scenes_name_projectId` " +
                 "ON `memory_scenes` (`name`, `projectId`)"
         )
+    }
+}
+
+/**
+ * v57 → v58（2026-11-28 计划整合 P0）：pending_items 加入库回写列。
+ * 写法沿用 MIGRATION_30_31 教训：NOT NULL + DEFAULT，实体侧不声明 defaultValue。
+ * 存量 imported 草稿的 importedEntityId 保持 0——历史记录不回填，只有升级后的
+ * 新入库才有真实 id（回填需要跨表猜映射，收益低风险高，不做）。
+ */
+private val MIGRATION_57_58 = object : androidx.room.migration.Migration(57, 58) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `pending_items` ADD COLUMN `importedEntityId` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `pending_items` ADD COLUMN `importedEntityType` TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+/**
+ * v58 → v59（2026-11-28 计划整合 P1）：轻量专项计划。
+ * 与 v38 被删的「长期计划」关键区别：没有 plan_steps、没有第二套状态机——Plan 只存
+ * 归组/目标/版本元数据，Todo/Schedule 仍是唯一执行实体。存量数据 planId=0 不受影响；
+ * 不做任何自动归组（标题猜测会错并，归组由用户或 AI 显式执行）。
+ */
+private val MIGRATION_58_59 = object : androidx.room.migration.Migration(58, 59) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `plans` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`title` TEXT NOT NULL, `goal` TEXT NOT NULL DEFAULT '', " +
+                "`projectId` INTEGER NOT NULL DEFAULT 0, `originSessionId` INTEGER NOT NULL DEFAULT 0, " +
+                "`status` TEXT NOT NULL DEFAULT 'active', " +
+                "`startDay` INTEGER NOT NULL DEFAULT 0, `endDay` INTEGER NOT NULL DEFAULT 0, " +
+                "`revision` INTEGER NOT NULL DEFAULT 1, `uid` TEXT NOT NULL DEFAULT '', " +
+                "`createdAt` INTEGER NOT NULL DEFAULT 0, `updatedAt` INTEGER NOT NULL DEFAULT 0, " +
+                "`archivedAt` INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_plans_status` ON `plans` (`status`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_plans_originSessionId` ON `plans` (`originSessionId`)")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `plan_changes` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`planId` INTEGER NOT NULL, `sessionId` INTEGER NOT NULL DEFAULT 0, " +
+                "`actor` TEXT NOT NULL DEFAULT 'user', " +
+                "`baseRevision` INTEGER NOT NULL DEFAULT 0, `newRevision` INTEGER NOT NULL DEFAULT 0, " +
+                "`summary` TEXT NOT NULL DEFAULT '', `opsJson` TEXT NOT NULL DEFAULT '', " +
+                "`clientKey` TEXT NOT NULL DEFAULT '', `createdAt` INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_plan_changes_planId` ON `plan_changes` (`planId`)")
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_plan_changes_planId_clientKey` " +
+                "ON `plan_changes` (`planId`, `clientKey`)"
+        )
+        db.execSQL("ALTER TABLE `todos` ADD COLUMN `planId` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `schedules` ADD COLUMN `planId` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `chat_sessions` ADD COLUMN `activePlanId` INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+/**
+ * v59 → v60（2026-11-28 计划整合 P2）：todos 加 habitKey（习惯身份）。
+ * 一列 ALTER；存量行 key='' 不变（归组由用户/AI 显式执行，不按标题猜）。
+ * 打卡统计的跨段聚合在 PlanRepo 层做（habitKey 相同的多段合并成一份账本），
+ * 不建独立 habits 表——调研结论：先轻量身份列，避免第二套习惯系统。
+ */
+private val MIGRATION_59_60 = object : androidx.room.migration.Migration(59, 60) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `todos` ADD COLUMN `habitKey` TEXT NOT NULL DEFAULT ''")
     }
 }
 

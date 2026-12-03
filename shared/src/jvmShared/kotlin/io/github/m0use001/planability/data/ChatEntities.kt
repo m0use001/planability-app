@@ -59,7 +59,10 @@ data class ChatSession(
      * - `"0"` = 本会话强制不联网。
      * 存字符串而不是 Boolean 是为了与 [thinking] 同口径，也便于将来加「仅读链接」等档位。
      */
-    val webSearch: String = ""
+    val webSearch: String = "",
+    /** v59（计划整合 P1）：本会话绑定的专项计划（0=未绑定）。创建计划时自动绑定；
+     *  解绑只是清这个指针，计划与任务本身都保留。 */
+    val activePlanId: Long = 0
 )
 
 /** 会话内消息。role: user/assistant/system/tool；status: streaming/done/stopped/error */
@@ -124,6 +127,10 @@ interface ChatDao {
 
     @Query("UPDATE chat_sessions SET permJson = :json WHERE id = :id")
     suspend fun setSessionPerm(id: Long, json: String)
+
+    /** v59（计划整合 P1）：绑定/解绑专项计划（0=解绑） */
+    @Query("UPDATE chat_sessions SET activePlanId = :planId WHERE id = :id")
+    suspend fun setActivePlan(id: Long, planId: Long)
 
     @Query("UPDATE chat_sessions SET model = :model, updatedAt = :now WHERE id = :id")
     suspend fun setSessionModel(id: Long, model: String, now: Long)

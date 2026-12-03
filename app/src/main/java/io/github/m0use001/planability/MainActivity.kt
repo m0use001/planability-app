@@ -31,6 +31,13 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 2026-11-27 切配色偶发闪退根修：把本进程**真实承载的别名**（以 activity-alias
+        // 启动时 getComponentName 返回 alias 本身）上报给 LauncherNightIcon，替代原来的
+        // 「PackageManager 里第一个 ENABLED 的别名」猜测——上轮切换会遗留两个 ENABLED
+        // （被保护的 + 上轮目标），猜错时本轮 apply 会把真承载者 disable → task 销毁。
+        // 上报后立即 reconcile 安全收陈旧（此前早期 apply 因无可信名单不敢收）。
+        runCatching { LauncherNightIcon.noteRunningComponent(componentName.className) }
+        runCatching { LauncherNightIcon.reconcile(this) }
         // 平板适配（2026-11-16）：manifest 已不再锁竖屏（那是全设备生效的，没法按屏幕尺寸分叉），
         // 改为这里给手机补回竖屏锁。
         //

@@ -5,6 +5,7 @@ import io.github.m0use001.planability.data.HourTask
 import io.github.m0use001.planability.data.Todo
 import io.github.m0use001.planability.ui.home.scoreBreakdown
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -59,23 +60,19 @@ class CompletionRateTest {
     }
 
     @Test
-    fun `doneCount 用滚出口径 不再数全部流水`() {
+    fun `loadDay 用实例单源 doneCount为零 不再三路合成`() {
         val repo = src("data/PlanRepo.kt")
-        // 9101b90e 把口径从「countRolledOffOn 一条 SQL」换成逐行版
-        // `rolled.size - rolledViews.size`（滚期完成的历史实例已还原成显示副本时不能再数一遍，
-        // 只有待办已被删除的那些才靠 doneCount 补位）。两者都满足"不数全部流水"这条要求，
-        // 所以两种写法都接受，但绝不能退回 countOn。
-        val rolledFormula = Regex("""doneCount\s*=\s*rolled\.size\s*-\s*rolledViews\.size""")
-        val legacyFormula = Regex("""doneCount\s*=\s*doneLogDao\.countRolledOffOn""")
+        // 2026-11-30 根治重构：模板行不滚、某天视图走 dayInstances（模板 + isActiveOn + resolveDay + 当天流水）。
+        // doneCount 概念随滚期消失（当日列表已含当天全部实例，不再需要"补位"——补位正是 200% 完成率的旧病根）。
+        assertTrue("loadDay 必须走 dayInstances（实例单源）", repo.contains("todos = dayInstances(dayKey)"))
         assertTrue(
-            "loadDay 的 doneCount 既不是滚出口径、也不是逐行版滚出口径——会重新引入 200% 完成率",
-            rolledFormula.containsMatchIn(repo) || legacyFormula.containsMatchIn(repo)
+            "doneCount 必须为 0（实例行已含当天全部，无需补位）",
+            Regex("""doneCount\s*=\s*0""").containsMatchIn(repo)
         )
-        assertTrue(
-            "doneCount 又回到 countOn（数全部流水）——会重新引入 200% 完成率",
-            !Regex("""doneCount\s*=\s*doneLogDao\.countOn""").containsMatchIn(repo)
-        )
-        val dao = src("data/PlanDaos.kt")
-        assertTrue("DoneLogDao 少了 countRolledOffOn 查询", dao.contains("countRolledOffOn"))
+        val loadDayBody = repo.substringAfter("suspend fun loadDay").substringBefore("suspend fun repairRolledPast")
+        assertFalse("loadDay 不许再用 rolledOffBetween 合成副本", loadDayBody.contains("rolledOffBetween"))
+        assertFalse("loadDay 不许再用 overdueDayView", loadDayBody.contains("overdueDayView"))
+        assertFalse("loadDay 不许再用 completedDayView", loadDayBody.contains("completedDayView"))
+        assertFalse("loadDay 不许再用 withDayPercent", loadDayBody.contains("withDayPercent"))
     }
 }

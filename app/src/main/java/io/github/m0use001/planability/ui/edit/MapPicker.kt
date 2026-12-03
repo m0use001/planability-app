@@ -600,7 +600,7 @@ fun MapPickerSheet(
                 // 空壳名字（"[]"）等同没有地址，别拿它当绑定名/显示名
                 val best = cleanLabel(hit.best)
                 if (best.isBlank()) return@onSuccess
-                // 不再拼「（高德）」这类来源后缀：用户要的是地名本身（F3c栋），
+                // 不再拼「（高德）」这类来源后缀：用户要的是地名本身（细部楼号），
                 // 来源对用户是噪音（2026-10-20 反馈）
                 selected = p.copy(label = best)
                 if (!nameEdited) placeName = best

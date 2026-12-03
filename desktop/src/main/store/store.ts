@@ -9,7 +9,7 @@ import * as path from 'node:path';
 import type {
 	CollectionName, Dump, Entity,
 	Schedule, Todo, Note, Notebook, Memory, Project, Assistant,
-	MemoryScene, MemoryPersona, MemoryEvidence,
+	MemoryScene, MemoryPersona, MemoryEvidence, Plan,
 } from '../../../shared/types';
 // A value, not a type — `import type` above cannot carry it. Single source of truth for which
 // collections exist, so exportDump cannot drift from CollectionName again.
@@ -136,9 +136,9 @@ export class Store {
 		const entity: Partial<Record<CollectionName, Entity[]>> = {};
 		for (const n of COLLECTIONS) { entity[n] = await this.load(n); }
 		await this.loadKv();
-		// schemaVersion=2（2026-11-09）：COLLECTIONS 已含 v2 三集合，导出却标 1——消费方按版本
-		// 分派会漏读三集合。手机端生产者（PhoneDump.kt:68）本就发 2，这里对齐；导入侧 1/2 都收。
-		return { schemaVersion: 2, exportedAt: Store.now(), entity, kv: Object.fromEntries(this.kvCache) };
+		// schemaVersion=3（2026-11-28 计划整合 P1）：COLLECTIONS 已含 plans（v2 三集合同前）。
+		// 导出要如实标版本——消费方按 1/2 解析会丢 plans 集合；导入侧 1/2/3 都收。
+		return { schemaVersion: 3, exportedAt: Store.now(), entity, kv: Object.fromEntries(this.kvCache) };
 	}
 
 	/** Merge another dump record-by-record: newer updatedAt wins. Returns merged count.
@@ -153,10 +153,10 @@ export class Store {
 	 *  match is ambiguous — we do NOT pair, and insert instead (duplicate beats wrong merge).
 	 */
 	async mergeDump(dump: Dump): Promise<number> {
-		// v2 只是**追加**三个集合；旧手机（v1）与新手机（v2）都必须能合并——
+		// v2/v3 只是**追加**集合与可选字段；旧手机（v1）与新手机（v3）都必须能合并——
 		// 过渡期里两端版本不同步是常态，卡死任何一边都会让同步静默停摆。
-		if (dump.schemaVersion !== 1 && dump.schemaVersion !== 2) {
-			throw new Error(`未知备份版本 ${dump.schemaVersion}（当前支持 1/2）`);
+		if (dump.schemaVersion !== 1 && dump.schemaVersion !== 2 && dump.schemaVersion !== 3) {
+			throw new Error(`未知备份版本 ${dump.schemaVersion}（当前支持 1/2/3）`);
 		}
 		let merged = 0;
 		const names = Object.keys(dump.entity) as CollectionName[];
@@ -273,6 +273,13 @@ export class Store {
 				const r = e as MemoryEvidence;
 				const mem = trim(r.memory);
 				return mem ? `${mem}#${r.messageId}` : '';
+			}
+			// dump v3（计划整合 P1）：计划用 **uid** 当自然键——手机 Long id 在 PC 首轮合并后
+			// 不再对应（赢家保留本地 id），uid 是两端唯一稳定身份（与记忆证据用名同理）。
+			case 'plans': {
+				const r = e as Plan;
+				const uid = trim(r.uid) || trim(r.id);
+				return uid ? `plan:${uid}` : '';
 			}
 			default:
 				return '';

@@ -196,7 +196,7 @@ internal fun splitMessageParts(
                     if (curChars >= maxChars) close()
                 }
             }
-            is ChatSegment.Card -> {
+            is ChatSegment.Card, is ChatSegment.RawCard -> {
                 // 卡片跟在当前片末尾；当前片已经有实质正文时也可以独占一片
                 if (curChars >= maxChars) close()
                 cur += seg

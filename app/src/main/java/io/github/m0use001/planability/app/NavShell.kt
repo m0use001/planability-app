@@ -2,6 +2,7 @@ package io.github.m0use001.planability.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -10,7 +11,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -35,9 +38,11 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
@@ -47,10 +52,12 @@ import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,10 +82,16 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import io.github.m0use001.planability.core.AppTime
+import io.github.m0use001.planability.core.formatMonthDay
+import io.github.m0use001.planability.core.toLocalDate
 import io.github.m0use001.planability.core.HapticEngine
 import io.github.m0use001.planability.core.LocalHaptics
 import io.github.m0use001.planability.core.LockShellChrome
@@ -631,6 +644,30 @@ fun SearchDrawerHost(
         // 页面滚动照旧。sheet 上的 drawerSwipeToClose 仍在，双保险。
         gesturesEnabled = drawerOpenish,
         drawerContent = {
+            // v73 P2：宽屏不用 M3 的 ModalDrawerSheet——它内部把宽度钉在
+            // MaximumDrawerWidth(360dp)，Modifier.width(600.dp) 被约束吃掉（模拟器实测：
+            // 平板 2560×1600 下抽屉仍是 360dp，双栏永远不触发）。这里直接画一个
+            // M3 规格的抽屉面板：圆角只在右侧两角、surfaceContainerLow 底色、
+            // 无 top/bottom inset 裁切，宽度自己说了算。
+            if (wideShell) {
+                androidx.compose.material3.Surface(
+                    color = androidx.compose.material3.DrawerDefaults.containerColor,
+                    shape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp),
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(640.dp)
+                ) {
+                    Box(Modifier.drawerSwipeToClose(drawerState)) {
+                        GlobalSearchContent(
+                            wide = true,
+                            onClose = {
+                                ShellChrome.searchOpen = false
+                                scope.launch { drawerState.close() }
+                            }
+                        )
+                    }
+                }
+            } else {
             androidx.compose.material3.ModalDrawerSheet {
                 Box(Modifier.drawerSwipeToClose(drawerState)) {
                     // 2026-11-19 用户「点日历有几率右划菜单不收回」：原来 onClose 只把
@@ -640,15 +677,16 @@ fun SearchDrawerHost(
                     // onClose 把 false 又写成 false，状态没变化 → 那条 effect 不触发 → 抽屉不收。
                     // 现在 onClose **直接关抽屉**（顺带同步标志位），与标志位解耦，race 消失。
                     GlobalSearchContent(
-                        // v70j：抽屉瘦身只属于宽屏（副框只存在宽屏）；手机没有副框，
-                        // 统计框 + 日历入口留在抽屉里（见 GlobalSearchContent 的 !wide 分支）。
-                        wide = wideShell,
+                        // v73：纯搜索页——评分卡/日历入口移出（首页副框与首页本就有同源入口），
+                        // 宽屏与手机共用同一布局，不再有 !wide 分支。
+                        wide = false,
                         onClose = {
                             ShellChrome.searchOpen = false
                             scope.launch { drawerState.close() }
                         }
                     )
                 }
+            }
             }
         }
     ) {
@@ -839,17 +877,49 @@ fun navAvoidPadding(): PaddingValues {
     }
 }
 
-private data class SearchRow(val type: String, val id: Long, val title: String, val sub: String)
+private val SEARCH_RECENT_KEY = "search.recent"
 
+/**
+ * 全局搜索抽屉内容（2026-11-27 改版：v73「纯搜索页」）。
+ *
+ * 用户实报（截图，关键词「微积分」）：同名待办连着 4 条、已完成与待完成混排、副标题
+ * 只有「已完成/待完成」、首屏还被今日评分卡吃掉一半 —— 搜索页当时是「评分卡 +
+ * 日历入口 + 平铺结果」。改版后的结构：
+ *
+ * ```
+ * 全局搜索                                   ✕
+ * [ 🔍 搜索日程 / 待办 / 笔记        ✕ ]
+ * [全部][待办][日程][笔记]   [已完成][更早]
+ * ── 待办 (2) ──────────────
+ * ✓ 补微积分笔记 ×3 ········· 待办 · 微积分 · 11-26 · 待完成
+ * ── 日程 (1) ──────────────
+ * ```
+ *
+ * - 评分卡与日历入口**移出**（首页副框/首页已有同源入口，v70i 的意图在手机档没兑现）；
+ * - 结果按类型分组、同标题折叠（`×N`）、默认只给「未完成 + 近 90 天」，其余收进
+ *   底部「更早 / 已完成 (n)」可展开区 —— 数据攒多了首屏也不会变成流水账；
+ * - 空输入给最近搜索 chip，无结果给三个动作而不是一句死文字。
+ *
+ * 规则本身全在 `SearchLogic.kt`（纯函数 + 单测），这里只负责取值与绘制。
+ */
 @Composable
 private fun GlobalSearchContent(
     onClose: () -> Unit,
-    // v70j：宽屏=true 抽屉只剩搜索（其余已并入首页副框）；手机=false 保留统计框+日历
-    //（手机没有副框，「合并至首页副框」对手机不成立——2026-11-22 用户指出误清）。
+    // v73：宽屏与手机共用纯搜索布局（评分卡不再占搜索页）。
+    // 2026-11-27：wide 又要用回来了——**日历入口**只在窄屏标题行恢复（宽屏副框
+    // HomeTodayPane 已有同源入口，不重复）。
     wide: Boolean,
 ) {
     var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<SearchRow>>(emptyList()) }
+    var items by remember { mutableStateOf<List<SearchItem>>(emptyList()) }
+    var recent by remember { mutableStateOf<List<String>>(emptyList()) }
+    var kindFilter by remember { mutableStateOf<SearchKind?>(null) }
+    var includeDone by remember { mutableStateOf(false) }
+    var includeOld by remember { mutableStateOf(false) }
+    // 分组内「还有 N 项」的展开态（按类型记）
+    var expandedKinds by remember { mutableStateOf<Set<SearchKind>>(emptySet()) }
+    var archivedExpanded by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val version by Graph.dataVersion.flow.collectAsState()
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -887,26 +957,70 @@ private fun GlobalSearchContent(
             }
         }
 
+    // 最近搜索：抽屉打开时读一次（settings KV，纯旁路配置，不进 SettingsSnapshot）
+    LaunchedEffect(Unit) {
+        recent = decodeRecent(runCatching { Graph.settings.raw(SEARCH_RECENT_KEY) }.getOrNull())
+    }
+
     LaunchedEffect(query, version) {
         if (query.isBlank()) {
-            results = emptyList()
+            items = emptyList()
         } else {
             val q = query.trim()
-            val schedules = Graph.plan.scheduleOccurrences(AppTime.today().minusDays(30), AppTime.today().plusDays(60))
-                .asSequence()
-                .filter { it.schedule.title.contains(q) || it.schedule.place.contains(q) }
-                .distinctBy { it.schedule.id }
-                .map { SearchRow("schedule", it.schedule.id, it.schedule.title, AppTime.millisToTime(it.start)) }
-                .toList()
-            val todos = Graph.plan.activeTodos()
+            // 待办：active() 已排除回收站；搜索范围放宽到「全部未删除」（含已完成），
+            // 由 buildSearchView 按 includeDone 分窗——原来这里只给 activeTodos()，
+            // 「已完成」开关就无从生效。
+            val projectNames = runCatching { Graph.projects.all().associate { it.id to it.name } }
+                .getOrDefault(emptyMap())
+            fun dayText(millis: Long): String =
+                if (millis <= 0) "" else {
+                    val d = millis.toLocalDate().formatMonthDay()
+                    // dayKey（当天 00:00 本地时区）= 只有日期；否则带 HH:mm。
+                    // 注意不能用 millis % 86400000 判——UTC+8 的 dayKey 余数不是 0。
+                    if (millis == AppTime.dayKeyOf(millis)) d else "$d ${AppTime.millisToTime(millis)}"
+                }
+            val todos = runCatching { Graph.db.todoDao().active() }.getOrDefault(emptyList())
                 .filter { it.title.contains(q) }
-                .map { SearchRow("todo", it.id, it.title, if (it.done) "已完成" else "待完成") }
-            // 2026-11-07 P0-1：笔记路改 NoteSearch（双路 FTS + RRF 排序 + LIKE 兜底）——
-            // 原来每键 allNotes() 全量读正文再 contains，规模一上来主线程就卡
+                .map { t ->
+                    val at = if (t.due > 0) t.due else t.date
+                    SearchItem(
+                        kind = SearchKind.TODO, id = t.id, title = t.title,
+                        projectId = if (t.folderId > 0) t.folderId else t.projectId,
+                        projectName = projectNames[if (t.folderId > 0) t.folderId else t.projectId].orEmpty(),
+                        atMillis = at, done = t.done, whenText = dayText(at),
+                        titleHit = true
+                    )
+                }
+            // 日程：scheduleOccurrences 只覆盖 ±30/60 天窗口，会漏掉更早的重复日程实例。
+            // 改用原始表 + 标题/地点匹配（同名实例折叠后正好合并成一行，不会爆量）。
+            val schedules = runCatching { Graph.db.scheduleDao().all() }.getOrDefault(emptyList())
+                .filter { !it.trashed && (it.title.contains(q) || it.place.contains(q)) }
+                .sortedByDescending { it.start }
+                .take(200)
+                .map { s ->
+                    SearchItem(
+                        kind = SearchKind.SCHEDULE, id = s.id, title = s.title,
+                        projectId = s.projectId, projectName = projectNames[s.projectId].orEmpty(),
+                        atMillis = s.start, whenText = dayText(s.start),
+                        snippet = s.place.takeIf { it.isNotBlank() }.orEmpty(),
+                        titleHit = s.title.contains(q)
+                    )
+                }
+            // 2026-11-07 P0-1：笔记路走 NoteSearch（双路 FTS + RRF + LIKE 兜底），不全量读正文
             val notes = runCatching {
                 io.github.m0use001.planability.ai.rag.NoteSearch.search(q, topK = 20)
-            }.getOrDefault(emptyList()).map { SearchRow("note", it.note.id, it.note.title, "笔记") }
-            results = (schedules + todos + notes).take(50)
+            }.getOrDefault(emptyList()).map { hit ->
+                SearchItem(
+                    kind = SearchKind.NOTE, id = hit.note.id, title = hit.note.title,
+                    projectId = hit.note.projectId,
+                    projectName = projectNames[hit.note.projectId].orEmpty(),
+                    atMillis = hit.note.updatedAt,
+                    whenText = dayText(hit.note.updatedAt),
+                    snippet = hit.snippet.replace(Regex("\\s+"), " ").trim().take(40),
+                    titleHit = hit.matchedBy.contains("title")
+                )
+            }
+            items = todos + schedules + notes
         }
     }
 
@@ -920,103 +1034,448 @@ private fun GlobalSearchContent(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("全局搜索", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.weight(1f))
-                // 关闭抽屉 = 顶栏返回一类的中性点击 → Tap
+                // 2026-11-27 用户「日历入口没了」：v73 把窄屏唯一的跨 tab 日历入口移除了
+                //（首页副框 HomeTodayPane 只存在宽屏——移除时误判「同源入口都有」）。
+                // 恢复在标题行（与退出并列，不额外占行高）；宽屏走副框，不重复。
+                if (!wide) {
+                    IconButton(onClick = {
+                        haptics.perform(HapticEngine.Kind.Tap)
+                        focusManager.clearFocus()
+                        onClose()
+                        // 记来源页：从别的一级页打开日历，关闭时要回来源（否则跳过原页）
+                        if (ShellNav.currentTab != "home") ShellNav.returnTab = ShellNav.currentTab
+                        Router.openHomeCalendar()
+                    }) {
+                        Icon(
+                            Icons.Rounded.CalendarMonth, contentDescription = "日历",
+                            // R11：入口图标 → 中性
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                // 退出 = 用户指定的「<」形图标（ArrowBackIosNew），不再是 ✕
                 IconButton(onClick = { haptics.perform(HapticEngine.Kind.Tap); onClose() }) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                    Icon(
+                        Icons.Rounded.ChevronLeft, contentDescription = "退出",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
-            OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth().then(fieldExtras),
-                    placeholder = { Text("搜索日程 / 待办 / 笔记") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search)
-                )
-                // v70j（2026-11-22 用户「手机模式下右划菜单怎么也清的只剩搜索了」）：v70i 的
-                // 「仅保留搜索」只该作用于宽屏——副框只存在宽屏，手机没有承接处。窄屏抽屉
-                // 恢复原有两件：今日统计框 + 日历入口（宽屏走首页副框的 HomeTodayPane）。
-                if (!wide) {
-                    // 今日数据可视化框（2026-10-24 用户要求：搜索框下面），与工作台抽屉/首页同源
-                    Spacer(Modifier.height(10.dp))
-                    io.github.m0use001.planability.ui.common.TodayStatsCard(Modifier.fillMaxWidth())
-                    // v19.7：日历按钮从首页标题栏移到这里（跨 tab 打开 + 记来源页）
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
-                                haptics.perform(HapticEngine.Kind.Tap)
-                                focusManager.clearFocus()
-                                onClose()
-                                // 记来源页：从别的一级页打开日历，关闭时要回来源（否则跳过原页）
-                                if (ShellNav.currentTab != "home") ShellNav.returnTab = ShellNav.currentTab
-                                Router.openHomeCalendar()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 10.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.CalendarMonth, contentDescription = null,
-                            // R11：抽屉/搜索里的入口行 = 装饰性图标 → 中性
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text("日历", style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
-            Spacer(Modifier.height(12.dp))
-            LazyColumn {
-                if (results.isEmpty() && query.isNotBlank()) {
-                    item {
-                        Text("没有匹配结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                items(results, key = { it.type + it.id }) { row ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
-                                // 打开一条搜索结果 = 命令类中性点击 → Tap（与抽屉其它行同档）
-                                haptics.perform(HapticEngine.Kind.Tap)
-                                focusManager.clearFocus()
-                                onClose()
-                                when (row.type) {
-                                    "schedule" -> Router.openSchedule("plan", row.id)
-                                    "todo" -> Router.openTodo("plan", row.id)
-                                    "note" -> Router.openNote(row.id)
+            // M3 搜索容器：胶囊 + surfaceContainerHigh（替换原来的绿色粗描边 OutlinedTextField——
+            // 搜索页的主色重描边在深色主题下像「输入错误态」，且和 M3 搜索容器规范不符）。
+            // 高度钉 48dp（M3 搜索栏规格）：清除按钮 32dp 只在有文字时出现，不钉高度的话
+            // 输入第一个字整条会跳高、清空又缩回（用户实报「输入框变大变小」）。
+            Surface(
+                shape = RoundedCornerShape(percent = 50),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth().then(fieldExtras)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp).height(48.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Search, contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            // 回车 = 提交一次搜索：记进最近搜索并收键盘（结果已经在实时更新）
+                            if (query.isNotBlank()) {
+                                recent = pushRecent(recent, query)
+                                scope.launch {
+                                    runCatching { Graph.settings.putRawValue(SEARCH_RECENT_KEY, encodeRecent(recent)) }
                                 }
                             }
-                            .padding(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = when (row.type) {
-                                "schedule" -> Icons.Rounded.CalendarMonth
-                                "todo" -> Icons.Rounded.CheckCircle
-                                else -> Icons.Rounded.MenuBook
+                            keyboard?.hide()
+                        }),
+                        decorationBox = { inner ->
+                            if (query.isEmpty()) {
+                                Text(
+                                    "搜索日程 / 待办 / 笔记",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                    if (query.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                haptics.perform(HapticEngine.Kind.Tap)
+                                query = ""
                             },
-                            contentDescription = null,
-                            // R11：搜索结果类型图标 → 中性
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(row.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1)
-                            Text(
-                                row.sub, style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close, contentDescription = "清除",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
                 }
             }
+            // 过滤行 + 结果区：v73 P2 起按实测宽度分两档——
+            // 窄屏（手机/竖屏）一栏：chip 横滑 + 结果全宽；
+            // 宽屏（平板抽屉 600dp）两栏：左 200dp 放过滤与最近搜索，右栏出结果。
+            // 实测宽度（不是 screenWidthDp）——抽屉自己有多宽才是真口径。
+            Spacer(Modifier.height(8.dp))
+            val view = remember(items, kindFilter, includeDone, includeOld) {
+                buildSearchView(items, System.currentTimeMillis(), kindFilter, includeDone, includeOld)
+            }
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val twoPane = maxWidth >= 520.dp
+                val filterBlock: @Composable () -> Unit = {
+                    FilterBlock(
+                        kindFilter = kindFilter,
+                        onKind = { haptics.perform(HapticEngine.Kind.Select); kindFilter = it },
+                        includeDone = includeDone,
+                        includeOld = includeOld,
+                        onToggleDone = { haptics.perform(HapticEngine.Kind.Select); includeDone = !includeDone },
+                        onToggleOld = { haptics.perform(HapticEngine.Kind.Select); includeOld = !includeOld },
+                        stacked = twoPane,
+                        // 宽屏左栏把「最近搜索」也收进来（窄屏它在结果列表顶部）
+                        recent = if (twoPane) recent else emptyList(),
+                        onPickRecent = {
+                            haptics.perform(HapticEngine.Kind.Select)
+                            query = it
+                        }
+                    )
+                }
+                val resultBlock: @Composable () -> Unit = {
+                    // Crossfade：空态 → 有结果 → 无结果切换时不硬闪一帧（M3 的 fadeThrough 手感）
+                    Crossfade(targetState = view.isEmpty to query.isBlank(), label = "search") { (empty, blank) ->
+                        LazyColumn(Modifier.fillMaxSize()) {
+                            if (blank) {
+                                if (!twoPane && recent.isNotEmpty()) {
+                                    item { SectionHeader("最近搜索") }
+                                    item {
+                                        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                                        androidx.compose.foundation.layout.FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                                        ) {
+                                            recent.forEach { term ->
+                                                AssistChip(
+                                                    onClick = {
+                                                        haptics.perform(HapticEngine.Kind.Select)
+                                                        query = term
+                                                    },
+                                                    label = {
+                                                        Text(term, style = MaterialTheme.typography.labelMedium)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                item {
+                                    Text(
+                                        "输入关键词搜索日程、待办和笔记",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                return@LazyColumn
+                            }
+                            if (empty) {
+                                item {
+                                    Column(Modifier.fillMaxWidth().padding(vertical = 24.dp)) {
+                                        Text(
+                                            "没有匹配「${query.trim()}」的结果",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Spacer(Modifier.height(12.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(onClick = {
+                                                haptics.perform(HapticEngine.Kind.Tap)
+                                                includeOld = true
+                                                includeDone = true
+                                            }) { Text("搜索全部时间") }
+                                            OutlinedButton(onClick = {
+                                                haptics.perform(HapticEngine.Kind.Tap)
+                                                query = ""
+                                            }) { Text("清空关键词") }
+                                        }
+                                    }
+                                }
+                                return@LazyColumn
+                            }
+                            // ---------- 分组结果 ----------
+                            view.sections.forEach { section ->
+                                item(key = "hdr-${section.kind}") {
+                                    SectionHeader("${section.kind.label} (${section.rows.size})")
+                                }
+                                val expanded = section.kind in expandedKinds
+                                val shown =
+                                    if (expanded) section.rows else section.rows.take(SECTION_PREVIEW_ROWS)
+                                items(shown, key = { "row-${section.kind}-${it.items.first().id}" }) { row ->
+                                    SearchResultRow(
+                                        row = row,
+                                        query = query,
+                                        onClick = {
+                                            haptics.perform(HapticEngine.Kind.Tap)
+                                            focusManager.clearFocus()
+                                            openSearchItem(row.primary, onClose)
+                                        }
+                                    )
+                                }
+                                if (section.rows.size > SECTION_PREVIEW_ROWS) {
+                                    item(key = "more-${section.kind}") {
+                                        MoreRow(
+                                            text = if (expanded) "收起"
+                                            else "还有 ${section.rows.size - SECTION_PREVIEW_ROWS} 项",
+                                            onClick = {
+                                                haptics.perform(HapticEngine.Kind.Tap)
+                                                expandedKinds = if (expanded) expandedKinds - section.kind
+                                                else expandedKinds + section.kind
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            // ---------- 历史 / 已完成（默认折叠） ----------
+                            if (view.archived.isNotEmpty()) {
+                                item(key = "hdr-archived") {
+                                    SectionHeader("更早 / 已完成 (${view.archived.size})")
+                                }
+                                val archivedShown =
+                                    if (archivedExpanded) view.archived else view.archived.take(2)
+                                items(archivedShown, key = { "arch-${it.kind}-${it.items.first().id}" }) { row ->
+                                    SearchResultRow(
+                                        row = row,
+                                        query = query,
+                                        dimmed = true,
+                                        onClick = {
+                                            haptics.perform(HapticEngine.Kind.Tap)
+                                            focusManager.clearFocus()
+                                            openSearchItem(row.primary, onClose)
+                                        }
+                                    )
+                                }
+                                if (view.archived.size > 2) {
+                                    item(key = "more-archived") {
+                                        MoreRow(
+                                            text = if (archivedExpanded) "收起"
+                                            else "展开全部 ${view.archived.size} 项",
+                                            onClick = {
+                                                haptics.perform(HapticEngine.Kind.Tap)
+                                                archivedExpanded = !archivedExpanded
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            item { Spacer(Modifier.height(24.dp)) }
+                        }
+                    }
+                }
+                if (twoPane) {
+                    Row(Modifier.fillMaxSize()) {
+                        // 左栏：过滤（竖排）+ 最近搜索。固定 200dp，右侧结果列吃剩余宽度。
+                        Column(Modifier.width(200.dp).fillMaxHeight()) { filterBlock() }
+                        Spacer(Modifier.width(16.dp))
+                        Box(Modifier.weight(1f).fillMaxHeight()) { resultBlock() }
+                    }
+                } else {
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxWidth()) { filterBlock() }
+                        Spacer(Modifier.height(4.dp))
+                        Box(Modifier.weight(1f)) { resultBlock() }
+                    }
+                }
+            }
         }
+    }
+}
+
+/**
+ * 过滤区（v73 P2 抽出来给两档布局共用）。
+ *
+ * [stacked] = 宽屏左栏：chip 竖排换行 + 底部带最近搜索；窄屏则是一行横滑 chip。
+ */
+@Composable
+private fun FilterBlock(
+    kindFilter: SearchKind?,
+    onKind: (SearchKind?) -> Unit,
+    includeDone: Boolean,
+    includeOld: Boolean,
+    onToggleDone: () -> Unit,
+    onToggleOld: () -> Unit,
+    stacked: Boolean,
+    recent: List<String>,
+    onPickRecent: (String) -> Unit,
+) {
+    // 2026-11-27 用户「滑动选择框与右划菜单手势冲突」：窄屏原来给 chip 行配
+    // horizontalScroll——水平位移被子组件消费的同时，sheet 根上的 drawerSwipeToClose
+    // 仍按原始触摸位置算 dx，向左滑选 chip 会同时触发「收抽屉」。统一改 FlowRow 换行：
+    // 6 个 chip 在抽屉内两行放得下、全部可见，且不再有水平子滚动源。
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+    androidx.compose.foundation.layout.FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        FilterChip(
+            selected = kindFilter == null,
+            onClick = { onKind(null) },
+            label = { Text("全部") }
+        )
+        SearchKind.entries.forEach { kind ->
+            FilterChip(
+                selected = kindFilter == kind,
+                onClick = { onKind(if (kindFilter == kind) null else kind) },
+                label = { Text(kind.label) }
+            )
+        }
+        FilterChip(
+            selected = includeDone,
+            onClick = onToggleDone,
+            label = { Text("已完成") }
+        )
+        FilterChip(
+            selected = includeOld,
+            onClick = onToggleOld,
+            label = { Text("更早") }
+        )
+    }
+    if (stacked && recent.isNotEmpty()) {
+        Spacer(Modifier.height(16.dp))
+        SectionHeader("最近搜索")
+        androidx.compose.foundation.layout.FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            recent.forEach { term ->
+                AssistChip(
+                    onClick = { onPickRecent(term) },
+                    label = { Text(term, style = MaterialTheme.typography.labelMedium) }
+                )
+            }
+        }
+    }
+}
+
+/** 分组小标题（titleSmall + onSurfaceVariant，与结果行的层级拉开但不用主色）。 */
+@Composable
+private fun SectionHeader(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp)
+    )
+}
+
+/** 「还有 N 项 / 收起 / 展开全部」行——中性文字按钮，不做成卡片。 */
+@Composable
+private fun MoreRow(text: String, onClick: () -> Unit) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 10.dp)
+    )
+}
+
+/**
+ * 一条结果行：图标 + 标题（关键词高亮）+ 折叠计数 + 副标题（类型 · 项目 · 时间 · 状态）。
+ * 不使用卡片包裹——列表靠留白与分组标题分隔，长列表才不会碎成一片块。
+ */
+@Composable
+private fun SearchResultRow(
+    row: SearchRowModel,
+    query: String,
+    dimmed: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val item = row.primary
+    val titleColor = if (dimmed) MaterialTheme.colorScheme.onSurfaceVariant
+    else MaterialTheme.colorScheme.onSurface
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 8.dp)
+    ) {
+        Icon(
+            imageVector = when (item.kind) {
+                SearchKind.SCHEDULE -> Icons.Rounded.CalendarMonth
+                SearchKind.TODO -> Icons.Rounded.CheckCircle
+                SearchKind.NOTE -> Icons.Rounded.MenuBook
+            },
+            contentDescription = null,
+            // R11：搜索结果类型图标 → 中性
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    buildAnnotatedString {
+                        highlightSpans(item.title, query).forEach { (piece, hit) ->
+                            if (hit) withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)) {
+                                append(piece)
+                            } else append(piece)
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (row.count > 1) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "×${row.count}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Text(
+                subtitleOf(item),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** 打开一条结果：走 Router 跨页跳转（与抽屉其它行同一条路径）。 */
+private fun openSearchItem(item: SearchItem, onClose: () -> Unit) {
+    onClose()
+    when (item.kind) {
+        SearchKind.SCHEDULE -> Router.openSchedule("plan", item.id)
+        SearchKind.TODO -> Router.openTodo("plan", item.id)
+        SearchKind.NOTE -> Router.openNote(item.id)
     }
 }

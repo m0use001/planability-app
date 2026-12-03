@@ -50,11 +50,14 @@ class DeepSeekSourcesTest {
     @Test
     fun `v57 迁移三件套齐全`() {
         val db = read("data/AppDatabase.kt")
-        assertTrue("版本没升到 57", db.contains("version = 57,"))
+        // v58 起版本继续前推：钉「≥57」而不是字面量，守的是 56_57 这一笔没被回退
+        val ver = Regex("version = (\\d+)").find(db)?.groupValues?.get(1)?.toIntOrNull()
+        assertTrue("版本必须不低于 57（实际 $ver）", ver != null && ver >= 57)
         assertTrue("迁移体丢了", db.contains("private val MIGRATION_56_57"))
         assertTrue(
+            // 链尾还会继续加迁移（v58 起），断言到 56_57 为止即可，不要钉后面的闭合括号
             "迁移没登记进 addMigrations",
-            db.contains("MIGRATION_55_56, MIGRATION_56_57)")
+            db.contains("MIGRATION_55_56, MIGRATION_56_57")
         )
         assertTrue(
             "v57 必须把 memories/memory_scenes 唯一索引换成 (name, projectId)",

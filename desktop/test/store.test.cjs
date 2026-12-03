@@ -66,9 +66,9 @@ function check(name, cond) {
 
 	// 8. export -> merge newer-wins semantics
 	const dump = await store.exportDump();
-	// COLLECTIONS 已含 v2 三集合，PC 导出按内容升版标 2（2026-11-09 契约修正；schemaVersion=1
-	// 会让按版本分派的消费方漏读三集合）。导入侧 1/2 都收，下面的 v1 合并用例仍走 schemaVersion:1。
-	check('dump schemaVersion=2（COLLECTIONS 已含 v2 三集合）', dump.schemaVersion === 2);
+	// COLLECTIONS 已含 v2 三集合 + v3 plans，PC 导出按内容升版标 3（2026-11-09/11-28 契约修正；
+	// 落后版本会让按版本分派的消费方漏读集合）。导入侧 1/2/3 都收，下面的 v1 合并用例不变。
+	check('dump schemaVersion=3（COLLECTIONS 已含 v2 三集合 + v3 plans）', dump.schemaVersion === 3);
 	check('dump exports EVERY known collection (not just N of them)',
 		COLLECTIONS.every(c => Object.prototype.hasOwnProperty.call(dump.entity, c)));
 	check('dump exports exactly the known collections',

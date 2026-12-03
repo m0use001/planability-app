@@ -193,12 +193,19 @@ object MemoryConsolidator {
         val working = Graph.memories.workingLayer()
         val recent = existing.sortedByDescending { it.updatedAt }.take(20)
         // v45：清单带上 scene，模型才能沿用已有场景名而不是每轮造新名字
-        val lines = (working + recent).distinctBy { it.id }.take(30).map {
+        val shown = (working + recent).distinctBy { it.id }.take(30)
+        val lines = shown.map {
             "- #${Graph.memories.bodyHash(it.body).take(6)} ${it.name}｜${it.type}｜" +
                 "${it.scene.ifBlank { "未分类" }}｜" +
                 "${it.description.ifBlank { it.body.take(40) }}｜${it.body.take(60)}"
         }
-        return lines.joinToString("\n")
+        // 2026-11-27 重复噪音根修：原来只给 30 条（工作层+最近20），库一大就看不见老条目，
+        // 模型没法沿用旧名 → 又开一条。这里把**其余**条目的名字/场景全量列一遍（只一行、
+        // 不带正文），模型据此沿用名字；归一化去重（normalizeMemoryName）再兜底。
+        val rest = existing.distinctBy { it.id }.filter { m -> shown.none { it.id == m.id } }
+        val inventory = rest.map { "- ${it.name}｜${it.scene.ifBlank { "未分类" }}" }
+        return lines.joinToString("\n") +
+            (if (inventory.isNotEmpty()) "\n\n<全部已有记忆名（沿用名字，勿另起新名）>\n" + inventory.joinToString("\n") else "")
     }
 
     /**

@@ -75,7 +75,8 @@ internal object PlanTools {
                 }
             }
             runCatching {
-                Graph.db.todoDao().byDate(dayKey)
+                // 2026-12-02 根治：走实例单源（todosOfDay 含当天重复习惯实例），别再 byDate 只读模板行
+                Graph.plan.todosOfDay(dayKey)
                     .filter { !it.done && it.due > 0 }
                     .sortedBy { it.due }
                     .forEach { t ->
@@ -153,6 +154,68 @@ internal object PlanTools {
         if (t.repeatType == "none") ""
         else " [重复:" + Recurrence.parseTodoRule(t).describeCompact(t.date.toLocalDate()) + "]"
 
+    /**
+     * v58（2026-11-28 计划整合 P0）：把 AI 的监督/数据记录参数落到待办（create 入库与
+     * edit 共用）。返回 (新待办, 错误文案)：参数一个都没提 → (原行, null)。
+     * 规则：
+     *  - `supervision:false` = 明确关监督，连带关数据记录（记录挂在监督下面，监督关了记录无意义）；
+     *  - `record:true` 必须有监督（本参传 true 或原行已开）——checkin_add 对没开数据记录的
+     *    待办会显式拒绝，建的时候就拦住，别等入库后打卡才失败；
+     *  - `record_kind` 只认 time/number/count/text/tags；record=true 没传 kind 时新建落
+     *    "time"（零输入只记时刻档）、编辑保留原 kind；
+     *  - record=true 且原行无 label 时补 title 当字段名（打卡面板/详情可读）。
+     */
+    fun todoWithSupervision(t: Todo, a: JSONObject): Pair<Todo, String?> {
+        val touched = a.has("supervision") || a.has("record") || a.has("record_kind") ||
+            a.has("record_label") || a.has("record_unit") || a.has("record_options")
+        if (!touched) return t to null
+        val sup = if (a.has("supervision")) a.optBoolean("supervision") else t.supervisionEnabled
+        val rec = if (a.has("record")) a.optBoolean("record") else t.dataRecordEnabled && sup
+        if (rec && !sup) {
+            return t to "record=true 需要先开监督：请同时传 supervision=true"
+        }
+        if (!sup) {
+            return t.copy(
+                supervisionEnabled = false, dataRecordEnabled = false,
+                dataRecordKind = "", dataRecordLabel = "", dataRecordUnit = "", dataRecordOptions = ""
+            ) to null
+        }
+        val kind = if (rec) {
+            when (val raw = a.optString("record_kind").trim().lowercase()
+                .ifBlank { t.dataRecordKind.ifBlank { "time" } }) {
+                "time", "number", "count", "text", "tags" -> raw
+                else -> return t to "record_kind 只认 time/number/count/text/tags（写的是「" + raw + "」）"
+            }
+        } else ""
+        var nt = t.copy(supervisionEnabled = true, dataRecordEnabled = rec, dataRecordKind = kind)
+        if (rec) {
+            if (a.has("record_label")) nt = nt.copy(dataRecordLabel = a.optString("record_label").trim())
+            if (a.has("record_unit")) nt = nt.copy(dataRecordUnit = a.optString("record_unit").trim())
+            if (a.has("record_options")) nt = nt.copy(dataRecordOptions = a.optString("record_options").trim())
+            if (nt.dataRecordLabel.isBlank()) nt = nt.copy(dataRecordLabel = t.title)
+        }
+        return nt to null
+    }
+
+    /**
+     * v58（2026-11-28 计划整合 P0）：正式表查重。todo_create/schedule_create 在落草稿前先
+     * 对**正式** todos/schedules（非回收站）跑同一套 [PendingDedup] 相似度判——此前只查
+     * 草稿池，AI 第二轮重新安排同一件事时旧条早已 imported，查不到就再插一条新 id，
+     * 「背单词」就是这么碎成好几段监督的。命中返回给人看的提示（含真实 id），没命中 null。
+     */
+    internal suspend fun formalDuplicateText(item: io.github.m0use001.planability.data.PendingItem): String? {
+        val dedup = io.github.m0use001.planability.data.PendingDedup
+        return if (item.kind == "schedule") {
+            Graph.plan.schedulesActiveUntil(Long.MAX_VALUE)
+                .firstOrNull { dedup.isDuplicate(dedup.virtualOf("schedule", it.title, it.start), item) }
+                ?.let { "日程 id=" + it.id + "「" + it.title + "」" }
+        } else {
+            Graph.plan.activeTodos()
+                .firstOrNull { dedup.isDuplicate(dedup.virtualOf("todo", it.title, it.date), item) }
+                ?.let { "待办 id=" + it.id + "「" + it.title + "」" }
+        }
+    }
+
     // ---------- todo_create / schedule_create / schedule_update / schedule_delete_today ----------
     //（2026-10-31 从 ToolExecImpls 挪入：参数接入重复/标签后 execute 第三次撞 64KB 上限）
 
@@ -173,6 +236,18 @@ internal object PlanTools {
         // 真正的 tagId 解析留给 PendingImporter（入库时才碰分类表）
         val (_, tagErr) = tagIdOf(a)
         if (tagErr != null) return ToolExecResult.fail(tagErr)
+        // v58（计划整合 P0）：监督参数同样**现在就校验**（错误早返回）；真正落行在 PendingImporter。
+        // 此前只在入库期拦——record=true 缺 supervision 的草稿能先躺在中枢，commit 才炸，
+        // 模型下一轮才拿到报错，多一轮往返。
+        val (_, svErrEarly) = todoWithSupervision(Todo(title = title), a)
+        if (svErrEarly != null) return ToolExecResult.fail(svErrEarly)
+        // v60（计划整合 P2）：监督型重复待办自动生成习惯身份——后续重建/复制能被正式表查重
+        // 与习惯聚合识别。非监督或非重复不生成（一次性任务无「习惯」语义）。
+        val autoHabit = a.optString("habit_key").trim().ifBlank {
+            if (a.optBoolean("supervision", false) && repeatOf(a)?.first?.repeats == true)
+                "h-" + java.util.UUID.randomUUID().toString().take(8)
+            else ""
+        }
         val place = a.optString("place")
         val due = a.optString("due").takeIf { it.isNotBlank() }
             ?.let { raw -> ToolExecImpls.parseDateTime(raw) ?: return ToolExecResult.fail("截止时刻看不懂：" + raw) }
@@ -180,6 +255,8 @@ internal object PlanTools {
         // v54 统一审核：不再直接 saveTodo，改成助理中枢草稿（payload=原始参数，
         // 入库时 PendingImporter 按 payload 忠实重建重复/优先级/标签）。直接进时间轴的唯一入口是 pending_commit。
         val createdAt = AppTime.nowMillis()
+        // v60：habit_key 先进 a，再 toString 成 payload（否则 payload 不含它，入库落不到行）
+        if (autoHabit.isNotBlank()) a.put("habit_key", autoHabit)
         val item = io.github.m0use001.planability.data.PendingItem(
             title = title, kind = "todo",
             timeText = ToolExecImpls.fmtDay(dayKey) + (if (due > 0) " " + AppTime.millisToTime(due) else "") +
@@ -194,6 +271,14 @@ internal object PlanTools {
             suggestedEnd = 0L,
             payload = a.toString()
         )
+        // v58（计划整合 P0）：正式表先查重——「第二轮重建计划」不再插新 id。
+        formalDuplicateText(item)?.let {
+            return ToolExecResult.ok(
+                "已有一条同名正式待办（" + it + "），未重复创建。要改它：先用 todo_query 确认编号，" +
+                    "再用 todo_edit 改日期/时刻/重复；要重排整个计划时也请在已有条目上改，别删了重建。",
+                "已有正式待办"
+            )
+        }
         // 2026-11-11 判重入库（用户「待处理审核中一堆重复的」）：重复命中不新插、返回空
         val draftId = Graph.info.addPendingItems(listOf(item)).firstOrNull() ?: -1L
         if (draftId > 0L) {
@@ -250,6 +335,14 @@ internal object PlanTools {
             suggestedEnd = realEnd,
             payload = a.toString()
         )
+        // v58（计划整合 P0）：正式表先查重（同 todo_create）。
+        formalDuplicateText(item)?.let {
+            return ToolExecResult.ok(
+                "已有一条同名正式日程（" + it + "），未重复创建。要改它：先用 schedule_query 确认编号，" +
+                    "再用 schedule_update 改时间/重复。",
+                "已有正式日程"
+            )
+        }
         // 2026-11-11 判重入库（用户「待处理审核中一堆重复的」）：重复命中不新插、返回空
         val draftId = Graph.info.addPendingItems(listOf(item)).firstOrNull() ?: -1L
         if (draftId > 0L) {
@@ -418,6 +511,10 @@ internal object PlanTools {
                 val p = a.optInt("percent", -1).coerceIn(-1, 100)
                 nt = nt.copy(percentDone = p)
             }
+            // v58（计划整合 P0）：监督/数据记录参数（supervision/record_*），与 create 同一解析
+            val (sv, svErr) = todoWithSupervision(nt, a)
+            if (svErr != null) return ToolExecResult.fail(svErr)
+            nt = sv
         // 地点绑坐标：没给坐标时按地点名查「分类管理 → 地点」（kind=1）回填
         if (nt.lat == 0.0 && nt.lng == 0.0 && nt.place.isNotBlank()) {
             placeCoords(nt.place)?.let { (lat, lng) -> nt = nt.copy(lat = lat, lng = lng) }

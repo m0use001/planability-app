@@ -183,10 +183,18 @@ class TodoProgressTest {
     // ------------------------------------------------------------------ 完成率权重
 
     @Test
-    fun `打卡权重恒为一 与百分比无关`() {
-        for (p in allPercents) {
-            assertEquals("done=true percent=$p 的权重不是 1", 1.0, TodoProgress.contribution(true, p), 0.0)
+    fun `打卡权重按进度 不再恒为一 未启用才是一`() {
+        // 2026-11-30 用户定稿：启用百分比时打卡也按 percent/100（15%→0.15），
+        // 打卡不再把权重压成 1.0；未启用(-1)打卡才 1.0。
+        for (p in 0..100) {
+            assertEquals(
+                "done=true percent=$p 的权重应为 $p/100",
+                p / 100.0, TodoProgress.contribution(true, p), 1e-9
+            )
         }
+        assertEquals("未启用打卡应 1.0", 1.0, TodoProgress.contribution(true, -1), 0.0)
+        // 用户报障场景：15% 打卡 → 0.15（不是 1.0，当天不该被顶成 100%）
+        assertEquals(0.15, TodoProgress.contribution(true, 15), 1e-9)
     }
 
     @Test

@@ -121,22 +121,48 @@ class DeadSeriesClampTest {
     }
 
     @Test
-    fun `completeTodo 的三个写回分支都必须收回系列内`() {
+    fun `completeTodo 不再滚期 不碰模板行日期`() {
         val src = repoText()
         val start = src.indexOf("suspend fun completeTodo(")
         assertTrue("找不到 completeTodo", start >= 0)
-        val end = src.indexOf("private fun nextOccurrence(", start)
+        val end = src.indexOf("suspend fun supervisionTodos(", start)
         assertTrue("找不到 completeTodo 的结束边界", end > start)
         val body = src.substring(start, end)
-        // 撤销 / 超期标记完成 / 一次性完成 —— 三处 update 的入参都可能是「今天的显示副本」
+        // 2026-11-30 根治重构：模板行不再滚动。完成只写当天流水（doneLog/percent/supervision），
+        // 非重复才在行上置 done；重复模板行的 date/done 不再前进，所以 nextRollTarget/clampIntoSeries
+        // /rolledPercent 这些滚期机器都不该再出现在 completeTodo 里。
         assertTrue(
-            "还有写回点没套收回闸口：todoDao.update(todo.copy(...)) 会把这些天的日期污染进行",
-            !body.contains("todoDao.update(todo.copy(")
+            "completeTodo 不许再滚期（nextOccurrence/nextRollTarget 已退役）",
+            !body.contains("nextOccurrence(") && !body.contains("nextRollTarget(")
         )
-        assertEquals(
-            "三处写回都应该过 clampIntoSeries（撤销 1 + 超期 1 + 一次性 1）",
-            3, Regex("clampIntoSeries\\(").findAll(body).count()
+        assertTrue(
+            "completeTodo 不许再算 rolledPercent / 把行 date 前进到 nextDate",
+            !body.contains("val rolledPercent") && !body.contains("date = AppTime.dayKey(nextDate")
         )
+        assertTrue(
+            "completeTodo 不许再套 clampIntoSeries（模板行不滚，无需收回系列内）",
+            !body.contains("clampIntoSeries(")
+        )
+        assertTrue("非重复完成应在行上置 done=true", body.contains("todo.copy(done = true, doneAt = now)"))
+    }
+
+    @Test
+    fun `删除或拆分某一份不滚模板行只动excludedDates`() {
+        val src = repoText()
+        for (fn in listOf("suspend fun excludeTodoOccurrence(", "suspend fun splitTodoOccurrence(")) {
+            val start = src.indexOf(fn)
+            assertTrue("找不到 $fn", start >= 0)
+            val end = src.indexOf("\n    }", start)
+            assertTrue("找不到 $fn 的结束边界", end > start)
+            val body = src.substring(start, end)
+            // 实例模型：模板 date 是系列锚点，滚它会移动整条系列相位（比原 bug 更糟）。
+            assertTrue("$fn 不许再调 rollTodoOffDay（会移动整条系列相位）", !body.contains("rollTodoOffDay("))
+            assertTrue("$fn 不许再调 nextRollTarget", !body.contains("nextRollTarget("))
+            assertTrue(
+                "$fn 必须按 id 取回模板行再改 excludedDates（别把 resolve 后的实例 date 写回模板）",
+                body.contains("todoDao.byId(t.id)")
+            )
+        }
     }
 
     @Test

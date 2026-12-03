@@ -14,17 +14,19 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * v53：**循环待办跨天流程**的真库验收（用户反复报的那条背单词）。
+ * v54（2026-12-03 实例模型重写）：**循环待办跨天流程**的真库验收（用户反复报的那条背单词）。
  *
- * 用户原话：「不仅今天看不到，切到昨天填完完成率自动填进今天当打卡了」。
- * 这组测试把他的话翻成可执行的断言，把四个环节一次钉死：
+ * 旧版断言「补账/完成 → 行滚到今天/明天」，那是**单行滚期**模型的语义（一份事实拆多份，
+ * 多天打卡反复出 bug 的根）。根治重构后改为**每日实例**模型：模板行 `date` 是系列锚点**永不前进**，
+ * 每天是否完成/多少只由那天的流水（doneLog / percentLog）决定，切天互不污染。
  *
- * 1. 补昨天的账 → 行滚到**今天**（不吞今天的实例），昨天的百分比不带到今天；
- * 2. 今天这份**未完成**（不能因为昨天打了卡就今天也算打卡）；
- * 3. 完成今天 → 行滚到明天，但**今天仍能查到已完成的副本**（不再"消失"）；
- * 4. 对今天的副本撤销 → 行拉回今天、完成流水撤掉（撤销真的生效）。
+ * 这组测试钉死新语义：
+ * 1. 完成今天 → 模板行 `date` **不动**（不滚），今天那天 done=true；
+ * 2. 明天是**独立的新实例**，未完成、进度默认 0（**不继承**今天设的 100%——即用户原话
+ *    「切到昨天填完成率自动填进今天」的根已被切断）；
+ * 3. 撤销今天 → 今天那天回到未完成，模板行仍不动。
  *
- * 走真库（Graph），自建自清。
+ * 走真库（Graph），自建自清；只对模拟器跑（日机禁 connected*AndroidTest，见 AGENTS §4）。
  */
 @RunWith(AndroidJUnit4::class)
 class RepeatingTodoFlowTest {
@@ -33,9 +35,8 @@ class RepeatingTodoFlowTest {
     private var todoId = 0L
 
     private val today get() = AppTime.today()
-    private val yesterday get() = today.minusDays(1)
     private val todayKey get() = AppTime.dayKey(today)
-    private val yesterdayKey get() = AppTime.dayKey(yesterday)
+    private val tomorrowKey get() = AppTime.dayKey(today.plusDays(1))
 
     @Before
     fun setUp() {
@@ -47,12 +48,12 @@ class RepeatingTodoFlowTest {
         runBlocking { if (todoId > 0) runCatching { Graph.plan.purgeTodo(todoId) } }
     }
 
-    /** 建一条「每天」待办，行日期在昨天（模拟"昨天没勾、今天来补"的场景） */
+    /** 建一条「每天」待办，锚点=今天（实例模型下模板 date 就是这个系列起点，不再滚动） */
     private suspend fun createDaily(percent: Int = 30): Todo {
         todoId = Graph.plan.saveTodo(
             Todo(
                 title = "背单词（回归测试）",
-                date = yesterdayKey,
+                date = todayKey,
                 repeatType = "daily",
                 percentDone = percent,
                 supervisionEnabled = true,
@@ -65,53 +66,44 @@ class RepeatingTodoFlowTest {
     }
 
     @Test
-    fun backfillYesterdayThenTodayStillPending() = runBlocking {
-        val t = createDaily()
-        // 视图在昨天：先把百分比落到昨天，再补打卡
-        Graph.plan.setPercentDone(t.id, 100, yesterdayKey)
-        val instance = Graph.plan.todosOfDay(yesterdayKey).first { it.id == t.id }
-        Graph.plan.completeTodo(instance, yesterday)
+    fun completeTodayDoesNotRollTemplateAndTomorrowIsFreshInstance() = runBlocking {
+        val t = createDaily(percent = 30)
+        // 给今天设 100% 再打卡（percent 习惯：打卡必须带 >0 进度）
+        Graph.plan.setPercentDone(t.id, 100, todayKey)
+        val todayInstance = Graph.plan.todosOfDay(todayKey).first { it.id == t.id }
+        Graph.plan.completeTodo(todayInstance, today)
 
         val row = Graph.plan.todoById(t.id)!!
-        assertEquals("补昨天的账后，行应滚到今天（不能跳到明天）", todayKey, row.date)
-        assertFalse("今天这份不能被算成已打卡", row.done)
-        assertEquals("昨天的 100% 不能带到今天这一期", 0, row.percentDone)
+        assertEquals("实例模型：模板行锚点不滚，仍是今天", todayKey, row.date)
+        assertFalse("重复模板行不会被置 done（完成态只在当天实例上）", row.done)
 
-        val todayView = Graph.plan.todosOfDay(todayKey).firstOrNull { it.id == t.id }
-        assertNotNull("今天应该能看到这条循环待办", todayView)
-        assertFalse("今天这份是未完成的", todayView!!.done)
+        val todayView = Graph.plan.todosOfDay(todayKey).first { it.id == t.id }
+        assertTrue("今天那天应已完成", todayView.done)
+        assertEquals("今天进度=100", 100, todayView.percentDone)
+
+        val tomorrowView = Graph.plan.todosOfDay(tomorrowKey).firstOrNull { it.id == t.id }
+        assertNotNull("明天应是独立的新实例（系列继续）", tomorrowView)
+        assertFalse("明天的实例未完成", tomorrowView!!.done)
+        assertEquals("今天设的 100% 不能带到明天（逐日独立）", 0, tomorrowView.percentDone)
     }
 
     @Test
-    fun completeTodayKeepsDoneCopyVisibleAndUndoWorks() = runBlocking {
-        val t = createDaily()
-        // 先把行拉到今天（直接建一条今天的实例）
-        Graph.plan.saveTodo(t.copy(date = todayKey))
-        val todayInstance = Graph.plan.todosOfDay(todayKey).first { it.id == t.id }
-        assertFalse(todayInstance.done)
+    fun completeThenUndoTodayInstance() = runBlocking {
+        // percent=-1（不启用百分比）= 纯打卡完成，便于验证 done 翻转
+        val t = createDaily(percent = -1)
+        val inst = Graph.plan.todosOfDay(todayKey).first { it.id == t.id }
+        assertFalse("初始今天的实例未完成", inst.done)
 
-        Graph.plan.completeTodo(todayInstance, today)
-        val after = Graph.plan.todoById(t.id)!!
-        assertEquals("完成今天后行滚到明天", AppTime.dayKey(today.plusDays(1)), after.date)
+        Graph.plan.completeTodo(inst, today)
+        val copy = Graph.plan.todosOfDay(todayKey).first { it.id == t.id }
+        assertTrue("完成今天后就地查到已完成", copy.done)
+        assertEquals("副本日期=今天", todayKey, copy.date)
+        assertEquals("模板行仍不滚", todayKey, Graph.plan.todoById(t.id)!!.date)
 
-        val copy = Graph.plan.todosOfDay(todayKey).firstOrNull { it.id == t.id }
-        assertNotNull("今天的已完成副本必须还能查到（用户『今天看不到』的根因）", copy)
-        assertTrue("副本是已完成状态", copy!!.done)
-        assertEquals(todayKey, copy.date)
-        // 列表口径：今天的循环副本算「进行中」，勾了也不会从今天列表消失
-        assertTrue(
-            "计划页『进行中』今天范围应包含它",
-            TodoListFilters.inActiveList(copy, todayKey, "today")
-        )
-
-        // 撤销：拿今天的副本去撤销（仓储要求传显示副本）
+        // 撤销：拿今天的已完成实例再 completeTodo 走撤销分支
         Graph.plan.completeTodo(copy, today)
-        val undone = Graph.plan.todoById(t.id)!!
-        assertEquals("撤销后行回到今天", todayKey, undone.date)
-        assertFalse("撤销后是未完成", undone.done)
-        assertTrue(
-            "撤销后今天的完成流水应删掉",
-            Graph.plan.todosOfDay(todayKey).first { it.id == t.id }.done.not()
-        )
+        val undone = Graph.plan.todosOfDay(todayKey).first { it.id == t.id }
+        assertFalse("撤销后今天回到未完成", undone.done)
+        assertEquals("撤销后模板行仍不滚", todayKey, Graph.plan.todoById(t.id)!!.date)
     }
 }

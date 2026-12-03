@@ -26,9 +26,8 @@ object WidgetRefresh {
         Graph.appScope.launch {
             // 单个组件失败不该拖累其它组件，所以逐个 runCatching 包一层；
             // 外层再包一层兜住 updateAll 自身抛异（例如 widget 已被删）。
-            runCatching { TodayWidget().updateAll(app) }
+            // 「今日」「多天总览」两席已于 2026-11-28 按用户指令删除（待重做）
             runCatching { CountdownWidget().updateAll(app) }
-            runCatching { RangeWidget().updateAll(app) }
             runCatching { ClockWidget().updateAll(app) }
             runCatching { ClockStackedWidget().updateAll(app) }
             runCatching { ScreenTimeWidget().updateAll(app) }

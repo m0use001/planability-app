@@ -64,8 +64,9 @@ object PhoneDump {
     suspend fun buildJson(db: AppDatabase = Graph.db): JSONObject {
         val root = JSONObject()
         // v2（2026-10-30）：追加 memory_evidence / memory_scenes / memory_persona。
-        // PC 端同时接受 1 与 2——过渡期两端版本不同步是常态。
-        root.put("schemaVersion", 2)
+        // v3（2026-11-28 计划整合 P3）：追加 plans 集合；todos/schedules 带 planId/habitKey。
+        // PC 端同时接受 1/2/3——过渡期两端版本不同步是常态。
+        root.put("schemaVersion", 3)
         root.put("exportedAt", System.currentTimeMillis())
         val ent = JSONObject()
 
@@ -87,6 +88,8 @@ object PhoneDump {
                 putIf(o, "endIso", isoOf(s.end))
                 putIf(o, "note", s.note)
                 if (s.projectId > 0) o.put("project", s.projectId)
+                // v3（计划整合 P1）：所属专项计划（0 不写，保持老客户端可读）
+                if (s.planId > 0) o.put("planId", s.planId)
                 o.put("priority", s.priority)
                 put(o)
             }
@@ -113,6 +116,9 @@ object PhoneDump {
                 o.put("priority", t.priority)
                 o.put("status", if (t.done) "done" else "open")
                 if (t.folderId > 0) o.put("project", t.folderId)
+                // v3（计划整合 P1/P2）：所属专项计划与习惯身份（空/0 不写）
+                if (t.planId > 0) o.put("planId", t.planId)
+                putIf(o, "habitKey", t.habitKey)
                 put(o)
             }
         })
@@ -252,6 +258,28 @@ object PhoneDump {
                         .put("body", p.body)
                         .put("version", p.version)
                 )
+            }
+        })
+
+        // ---------- dump v3：专项计划（计划整合 P1） ----------
+        //
+        // id 直接用 **uid**（v59 起计划行带 UUID）：跨端 mergeDump「赢家保留本地 id」的规则下，
+        // 手机 Long id 在 PC 首轮合并后就不再对应，uid 是两端唯一稳定身份——与 dump v2
+        // 的记忆证据用名字、场景用 scene_<name> 同一个道理。
+        ent.put("plans", JSONArray().apply {
+            db.planDao().all().forEach { p ->
+                val o = JSONObject()
+                o.put("id", p.uid.ifBlank { sid(p.id) })
+                o.put("createdAt", p.createdAt)
+                o.put("updatedAt", p.updatedAt)
+                if (p.status != "active") o.put("deletedAt", if (p.archivedAt > 0) p.archivedAt else p.updatedAt)
+                o.put("title", p.title)
+                putIf(o, "goal", p.goal)
+                if (p.projectId > 0) o.put("project", p.projectId)
+                putIf(o, "status", p.status)
+                putIf(o, "uid", p.uid)
+                if (p.revision > 1) o.put("revision", p.revision)
+                put(o)
             }
         })
 

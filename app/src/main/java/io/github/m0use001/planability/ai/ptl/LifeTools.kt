@@ -168,6 +168,14 @@ internal object LifeTools {
                 (it as? Number)?.toFloat()
             } ?: -1f
         )
+        // v58（计划整合 P0）：正式表先查重（同 todo_create——pending_add 也是 AI 建计划的通道）
+        PlanTools.formalDuplicateText(item)?.let {
+            return ToolExecResult.ok(
+                "已有一条同名正式" + (if (kind == "todo") "待办" else "日程") + "（" + it + "），未重复创建。" +
+                    "要改它请先 todo_query/schedule_query 拿编号再用 edit 工具，别删了重建。",
+                "已有正式条目"
+            )
+        }
         // 2026-11-11 判重入库（用户「待处理审核中一堆重复的」）：重复命中不新插、返回空，
         // 工具明确回「已有」——不能按 createdAt 盲读，否则 undo 会挂到旧草稿上
         val id = Graph.info.addPendingItems(listOf(item)).firstOrNull() ?: -1L
@@ -205,7 +213,10 @@ internal object LifeTools {
             return ToolExecResult.fail("草稿「" + item.title + "」已处理过（" + item.status + "），别重复入库")
         }
         val (_, text, clash) = try {
-            PendingImporter.commit(item, overrides = a, sessionId = sessionId)
+            // v59：AI 发起的入库在计划留痕里记 actor=ai（中枢 UI 卡片走默认 user）
+            Graph.plan.withPlanActor("ai", sessionId) {
+                PendingImporter.commit(item, overrides = a, sessionId = sessionId)
+            }
         } catch (e: IllegalArgumentException) {
             return ToolExecResult.fail(e.message ?: "入库参数有误")
         }

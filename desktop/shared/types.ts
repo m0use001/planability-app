@@ -29,6 +29,8 @@ export interface Schedule extends Entity {
 	tag?: string;
 	/** 自由标签串（手机 labels parity）。 */
 	labels?: string;
+	/** dump v3（计划整合 P1）：所属专项计划的**手机端 Long id**（PC 无 plans 编辑 UI，只透传）。 */
+	planId?: number;
 }
 
 export interface Todo extends Entity {
@@ -48,6 +50,22 @@ export interface Todo extends Entity {
 	tag?: string;
 	/** 自由标签串（手机 labels parity）。 */
 	labels?: string;
+	/** dump v3（计划整合 P1/P2）：所属专项计划（手机 Long id）与习惯身份 key（PC 只透传）。 */
+	planId?: number;
+	habitKey?: string;
+}
+
+/** dump v3（计划整合 P1）：手机端轻量专项计划。id = 手机端 uid（跨端稳定身份，见契约文档）。 */
+export interface Plan extends Entity {
+	title: string;
+	goal?: string;
+	project?: number;
+	/** active / done / archived（archived 时 dump 带 deletedAt） */
+	status?: string;
+	/** 跨端稳定身份（手机端 v59 起每行带 UUID；自然键用它） */
+	uid?: string;
+	/** 单调修订号（手机端每次计划写入 +1；PC 只读展示） */
+	revision?: number;
 }
 
 export interface Note extends Entity {
@@ -223,15 +241,18 @@ export const COLLECTIONS = [
 	// dump v2（2026-10-30）：手机端 v45 记忆分层。证据按**记忆名**关联，不按 id——
 	// mergeDump 的规则是「赢家保留本地 id」，手机 id 在 PC 合并后不一定还在。
 	'memory_scenes', 'memory_persona', 'memory_evidence',
+	// dump v3（2026-11-28 计划整合 P1）：轻量专项计划（手机 v59 起；id=uid 跨端稳定）
+	'plans',
 ] as const;
 
 export type CollectionName = (typeof COLLECTIONS)[number];
 
 /**
- * dump 版本：1 = 七集合；2 = 追加 memory_scenes / memory_persona / memory_evidence。
- * 两端都必须**同时接受** 1 和 2（旧手机 ↔ 新 PC 的过渡期里，只有一边升就断）。
+ * dump 版本：1 = 七集合；2 = 追加 memory_scenes / memory_persona / memory_evidence；
+ * 3 = 追加 plans，todos/schedules 带 planId（v2 起语义：0/缺省 = 不归属）。
+ * 两端都必须**同时接受** 1/2/3（旧手机 ↔ 新 PC 的过渡期里，只有一边升就断）。
  */
-export type DumpSchemaVersion = 1 | 2;
+export type DumpSchemaVersion = 1 | 2 | 3;
 
 export interface Dump {
 	schemaVersion: DumpSchemaVersion;

@@ -75,6 +75,9 @@ object ToolRouter {
         // 「我没有能修改草稿时刻的工具」。草稿修改与查询同属「拿编号再改」的生命周期口子，
         // 同样常驻（名字是模型自然会用到的叫法，别再让它发现"这个工具不存在"）。
         "pending_update",
+        // v59（计划整合 P1）：plan_query 进地板——「改计划前先查当前 revision/编号」是
+        // plan_patch 的前置口子，与 todo_query/schedule_query 同属"拿编号再改"的生命周期。
+        "plan_query",
     )
 
     /**
@@ -97,8 +100,9 @@ object ToolRouter {
      * 30 只剩 7 个打分名额（◆ 的 todo_query 正是在这个量级被挤掉）。
      * 规则：**TOP_K 至少给打分组留 11 个位置**，地板扩一个、TOP_K 跟着扩一个。
      * 2026-11-12 34→35：pending_update 进地板（同会话同日第三次），地板=24。
+     * 2026-11-28 35→36：plan_query 进地板（计划整合 P1），地板=25。
      */
-    const val TOP_K = 35
+    const val TOP_K = 36
 
     /** 强制保留的下限：地板 + 强制名都凑不齐时，窄化没有意义 */
     private const val MIN_GAIN = 4

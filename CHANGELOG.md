@@ -3,6 +3,41 @@
 Before 1.0.0 the project had no version tags; internal iterations advanced
 through working versions v1–v77. Semantic versioning starts at 1.0.0.
 
+## [1.2.0] — 2026-12-03
+
+### Repeated todos — per-day instance model (root fix)
+- Rebuilt repeated-todo tracking on a **per-day instance model**: the series
+  template no longer rolls its date forward; each occurrence is an independent
+  day's fact. This eliminates the long-standing "multi-day check-in" bugs where
+  a single day's completion flipped between 0%/100% and disagreed across views.
+- Completion weight follows the **actual percent** you set (15% counts as 15%,
+  never a full check). Daily progress is set with a slider sheet — no more
+  forced "check-in time" input.
+- Plan page shows **one row per series**, expandable into a per-day breakdown
+  with real per-day %, done/late/missed states; the "overdue" badge now counts
+  only real overdue instances (no phantom counts).
+- Deleting or splitting a single occurrence no longer shifts the whole series.
+- AI `data_history` completion stats are computed from instances, consistent
+  with the rest of the app.
+
+### Special plans
+- Plans are first-class entities: create a plan, attach todos/schedules, track
+  goals and status, with AI read/write sync and a plan-change ledger.
+- Habit identity merges the same habit across series segments for unified stats.
+
+### AI chat
+- Visual component cards in conversations: image / SVG / interactive HTML
+  sandbox cards (strict sandbox: no network, files or storage).
+- Fixes: streaming auto-follow sticking near the bottom; occasional crash when
+  switching color schemes; formula-rendering jitter.
+- Memory: de-duplicated recall noise (normalized names, full listing, prompt cap).
+
+### Search & widgets
+- Dedicated global search page: grouped, collapsible results, default scope,
+  recent searches; wide-screen two-pane drawer.
+- Removed the "Today" and "multi-day overview" home-screen widgets (to be
+  redesigned later).
+
 ## [1.1.0] — 2026-11-27
 
 ### AI workbench

@@ -163,7 +163,7 @@ object ToolRegistry {
         ),
         ToolDef(
             name = "todo_create", cnDescription = "创建一条待办（先落助理中枢草稿，用户审核后进时间轴）",
-            whenToUse = "用户说要加个待办/任务/提醒自己做某事时；「每天/每周X/每隔N天」这类重复任务必须传 repeat 参数。v54 统一审核——工具产出的是中枢草稿而非正式待办，返回文案会带草稿编号，要向用户说明",
+            whenToUse = "用户说要加个待办/任务/提醒自己做某事时；「每天/每周X/每隔N天」这类重复任务必须传 repeat 参数；「监督我/打卡/帮我坚持」这类要求传 supervision=true（可配 record_* 记数据）。v54 统一审核——工具产出的是中枢草稿而非正式待办，返回文案会带草稿编号，要向用户说明",
             risk = Risk.CONFIRM,
             params = listOf(
                 ToolParam("title", "string", "待办标题", required = true),
@@ -180,6 +180,15 @@ object ToolRegistry {
                 ToolParam("repeat_until", "string", "重复截止日 yyyy-MM-dd，缺省=一直重复"),
                 ToolParam("due", "string", "截止时刻 HH:mm 或日期+时刻（可选；**不传=不设时间**，日期仍必填——无时间待办会汇总在首页底部「未设置时间计划」胶囊里，别再编一个假时间）"),
                 ToolParam("percent", "integer", "完成度百分比 0-100（可选；不传=不启用）。做了一部分的活（如读到第 6 章）主动汇报 percent=60，会按比例计入当天完成率；100 = 做完了但没打卡（进度满载）。**它不改变打卡状态**——要标打卡完成用 todo_complete"),
+                // v58（计划整合 P0）：监督/数据记录随创建一次配齐——此前 AI 建完还得让用户去编辑器手动开
+                ToolParam("supervision", "boolean", "开启打卡监督（可选）。用户说「监督我/打卡/提醒我坚持/盯着我做」时传 true；重复任务+监督才构成可统计的习惯"),
+                ToolParam("record", "boolean", "记录打卡数据（可选，需 supervision=true）：每次打卡记载荷。只记做没做就不用传"),
+                ToolParam("record_kind", "string", "数据记录类型 time/number/count/text/tags（可选，缺省 time=只记时刻）。number/count 要配合 record_unit，tags 配 record_options"),
+                ToolParam("record_label", "string", "字段名/提示语，如「体重」「背单词量」（可选，缺省用标题）"),
+                ToolParam("record_unit", "string", "数值型单位，如 kg/ml/个（可选）"),
+                ToolParam("record_options", "string", "tags 型的预设选项，逗号分隔（可选）"),
+                // v60（计划整合 P2）：习惯身份——监督型重复待办自动生成；建好的可被 merge_habit 复用
+                ToolParam("habit_key", "string", "习惯身份 key（可选；缺省时监督+重复会自动生成，重建后打卡统计自动跨段合并）。已有同 key 的待办会在统计层自动聚合"),
                 ToolParam("tag", "string", "分类标签名（可选，须是已有标签，用 plan_category_list 查）"),
                 ToolParam("labels", "string", "自由标签，逗号分隔，如 工作,重要（可选）")
             )
@@ -203,6 +212,13 @@ object ToolRegistry {
                 ToolParam("repeat", "string", "新重复规则，语法同 todo_create；传 none 取消重复（可选）"),
                 ToolParam("repeat_until", "string", "新重复截止日，缺省=一直重复（可选）"),
                 ToolParam("percent", "integer", "新完成度 0-100（可选；不传=不改）。用户说「做了一半了/还差一点」时更新；0-99 设进度、100 = 做完了但没打卡、-1 关掉百分比。**不改变打卡状态**——要打卡用 todo_complete"),
+                // v58（计划整合 P0）：监督/数据记录也能改（不传=不改；supervision=false 连带关记录）
+                ToolParam("supervision", "boolean", "开/关打卡监督（可选，不传=不改）。用户说「给它加上打卡监督」「别监督了」时传"),
+                ToolParam("record", "boolean", "开/关数据记录（可选，不传=不改；需监督开启中）"),
+                ToolParam("record_kind", "string", "新数据记录类型 time/number/count/text/tags（可选，不传=不改）"),
+                ToolParam("record_label", "string", "新字段名/提示语（可选，不传=不改）"),
+                ToolParam("record_unit", "string", "新数值型单位（可选，不传=不改）"),
+                ToolParam("record_options", "string", "新 tags 型预设选项，逗号分隔（可选，不传=不改）"),
                 ToolParam("tag", "string", "分类标签名（可选）"),
                 ToolParam("labels", "string", "自由标签，逗号分隔（整体替换，可选）")
             )
@@ -212,6 +228,43 @@ object ToolRegistry {
             whenToUse = "用户明确说某个待办不要了/删掉时",
             risk = Risk.DANGER,
             params = listOf(ToolParam("id", "integer", "待办 id（来自 todo_query）", required = true))
+        ),
+        // ---------- v59（2026-11-28 计划整合 P1）：专项计划（归组/版本/批次变更） ----------
+        ToolDef(
+            name = "plan_create", cnDescription = "创建一份专项计划并绑定到本会话（如「四级备考」「减脂 30 天」）",
+            whenToUse = "用户要围绕一个目标做**一组**安排时——先建计划再往里加任务/日程，别把一整个备考计划拆成一堆没有归属的待办。零散单条添加仍用 todo_create",
+            risk = Risk.CONFIRM,
+            params = listOf(
+                ToolParam("title", "string", "计划名，如「四级备考」", required = true),
+                ToolParam("goal", "string", "目标描述（可选，如「12 月考试，词汇+听力+阅读三线」）"),
+                ToolParam("project", "integer", "所属项目 id（可选，缺省=会话所在项目）")
+            )
+        ),
+        ToolDef(
+            name = "plan_query", cnDescription = "查看专项计划的当前真实状态（任务/日程带真实 id、revision、最近变更）",
+            whenToUse = "改计划前**必须先查**——拿当前 revision 与各条目编号；用户问「我的备考计划进展」「我之前安排了什么」也用。缺省查本会话绑定的计划",
+            params = listOf(
+                ToolParam("plan_id", "integer", "计划 id（可选，缺省=本会话绑定的计划）")
+            )
+        ),
+        ToolDef(
+            name = "plan_patch", cnDescription = "对专项计划做一批变更（建/改/删/归组/改计划信息），事务内全或无，带版本与幂等",
+            whenToUse = "安排或调整一整个计划时（一次审批覆盖整组变更）。ops 里 create_todo/create_schedule 直接带监督参数；update_todo/update_schedule 的 id 必须先 plan_query 拿到；attach 把已有散条目归组。revision 冲突说明用户刚改过，先重新 plan_query",
+            risk = Risk.CONFIRM,
+            params = listOf(
+                ToolParam("plan_id", "integer", "计划 id（可选，缺省=本会话绑定的计划）"),
+                ToolParam("base_revision", "integer", "基于的 revision（可选，缺省=当前值；与当前不一致会拒绝执行）"),
+                ToolParam("ops", "array", "操作数组（1-50 项）。op 取值：create_todo{title,date,due,repeat,supervision,record,record_kind,...} / update_todo{id,...} / delete_todo{id} / create_schedule{title,start,end,repeat,...} / update_schedule{id,...} / delete_schedule{id} / attach{kind:todo|schedule,ids:[...]} / update_plan{title,goal,status} / merge_habit{ids:[至少2个待办id]}（v60：把历史断续的同名监督段合并成一个习惯，打卡统计跨段聚合）", required = true),
+                ToolParam("client_key", "string", "幂等键（可选）：同一批重试不会执行两次；缺省按会话+ops 内容自动生成")
+            )
+        ),
+        ToolDef(
+            name = "plan_archive", cnDescription = "归档专项计划：任务/日程只解绑不删除，打卡与变更历史保留",
+            whenToUse = "用户说「这个备考计划结束了/不用了」时。**只归档不删任务**——要真正删任务得逐条 todo_delete，别用归档当删除",
+            risk = Risk.CONFIRM,
+            params = listOf(
+                ToolParam("plan_id", "integer", "计划 id（可选，缺省=本会话绑定的计划）")
+            )
         ),
         ToolDef(
             name = "checkin_query", cnDescription = "查询待办的打卡/数据记录（体重、喝水、习惯打卡等）",
@@ -1153,7 +1206,9 @@ object ToolRegistry {
         // 重复参数、打卡数据、分类总览。checkin_* 归 todo 域（数据记录是待办的一部分）。
         "todo" to listOf(
             "todo_query", "todo_create", "todo_complete", "todo_edit", "todo_delete",
-            "checkin_query", "checkin_add", "plan_category_list", "plan_category_create"
+            "checkin_query", "checkin_add", "plan_category_list", "plan_category_create",
+            // v59（计划整合 P1）：专项计划（归组/版本/批次变更）
+            "plan_create", "plan_query", "plan_patch", "plan_archive"
         ),
         "note" to listOf(
             "library_search", "note_search", "kb_ask", "note_read", "note_create", "note_append",

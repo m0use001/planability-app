@@ -1,5 +1,8 @@
 package io.github.m0use001.planability.data
 
+import io.github.m0use001.planability.core.AppTime
+import io.github.m0use001.planability.core.toLocalDate
+
 /**
  * 待处理草稿判重（2026-11-11 用户「待处理审核中一堆重复的」）。
  *
@@ -82,6 +85,21 @@ object PendingDedup {
     }
 
     fun isDuplicate(a: PendingItem, b: PendingItem): Boolean = isDuplicate(fingerprint(a), fingerprint(b))
+
+    /**
+     * v58（2026-11-28 计划整合 P0）：正式主行 → 虚拟草稿。
+     * 「AI 重建计划」碎片化的另一半根源是**正式表不参与草稿判重**——AI 第二轮再安排
+     * 「背单词」，草稿池里查不到（旧的那条早 imported 了），又插一条新 id。
+     * 这里把 todos/schedules 主行映射成虚拟 PendingItem，走同一套相似度判
+     * （dayKey → 「M月D日」，命中 MONTH_DAY_CN 规则）。纯函数，JVM 直测。
+     */
+    fun virtualOf(kind: String, title: String, dayKey: Long): PendingItem {
+        val d = dayKey.toLocalDate()
+        return PendingItem(
+            title = title, kind = kind,
+            timeText = d.monthValue.toString() + "月" + d.dayOfMonth + "日"
+        )
+    }
 
     /** 入库前判重：同批内自判 + 与现有 pending 判重；返回真正要新插的条目 */
     fun freshOf(existing: List<PendingItem>, incoming: List<PendingItem>): List<PendingItem> {

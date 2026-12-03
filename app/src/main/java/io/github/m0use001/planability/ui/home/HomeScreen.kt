@@ -552,28 +552,34 @@ fun HomeScreen(onSelectTab: (String) -> Unit) {
                     // 展开态第三行：当天日程/待办数量（用户 2026-10-25 要求）。
                     // 数值用主色加粗、名词用中性小字，扫一眼就能读出"今天有几件事"。
                     expandedMeta = {
+                        // 2026-12-03：中文(CJK回退字体)与数字(Google Sans Flex)基线高度不同，
+                        // 四个 Text 默认顶对齐会竖直错位——统一按**基线对齐**（alignByBaseline）。
                         Row {
                             Text(
                                 "日程 ",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.alignByBaseline()
                             )
                             Text(
                                 "${bundle?.schedules?.size ?: 0}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.alignByBaseline()
                             )
                             Text(
                                 " · 待办 ",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.alignByBaseline()
                             )
                             Text(
                                 "${bundle?.todos?.size ?: 0}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.alignByBaseline()
                             )
                         }
                     },

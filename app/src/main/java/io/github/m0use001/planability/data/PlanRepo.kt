@@ -3,6 +3,7 @@
 import io.github.m0use001.planability.core.AppTime
 import io.github.m0use001.planability.core.toLocalDate
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
@@ -23,6 +24,14 @@ data class SupervisionStat(
     val streak: Int,
     val total: Int,
     val checkedDays: Set<Long>
+)
+
+/** v60（计划整合 P2）：习惯分组——同 habitKey 的多段折叠成一行，统计跨段聚合 */
+data class HabitGroup(
+    val habitKey: String,
+    val title: String,
+    val todos: List<Todo>,
+    val activeTodo: Todo
 )
 
 /** 打卡监督总览行（数据中心 + 计划页完成度） */
@@ -55,6 +64,23 @@ data class CheckinSeries(
     val points: List<Pair<Long, Double>>
 )
 
+/**
+ * 全史实例统计（AI data_history 的 todo 口径，2026-12-03 统一）。
+ *
+ * 旧口径「历史完成率 = 主记录 done 标记数 / 主记录数」在实例模型下**必然失真**：
+ * 重复系列的模板行永远不置 done（完成态只落那天流水），于是天天打卡的习惯被算成「未完成」。
+ * 这里改为按**实例**统计——应完成 = 区间内 materializeDates 出现的实例日总数，
+ * 已完成 = 这些实例日里在 doneLog（唯一完成事实）中命中过的数量，与首页/计划页/日历同源。
+ */
+data class HistoryStats(
+    val series: Int,      // 未删除待办主记录数（重复系列 + 一次性）
+    val oneOff: Int,      // 其中非重复
+    val repeating: Int,   // 其中重复系列
+    val trashed: Int,     // 回收站
+    val expected: Int,    // 区间内应完成实例数
+    val done: Int,        // 区间内已完成实例数
+)
+
 /** 首页某日数据包 */
 data class DayBundle(    val date: LocalDate,
     val schedules: List<ScheduleOcc>,
@@ -75,44 +101,6 @@ private const val MAX_LEDGER_LOOKBACK_DAYS = 90L
 private val PLACEHOLDER_NAMES = setOf(
     "未排地点", "未设置地点", "未安排", "-", "—", "地点", "某处", "未命名", "未知", "待定"
 )
-
-/**
- * 「漏勾即消失」的补口（2026-11-03）：单行滚期模型的 date 只在勾选时前进，某天没勾
- * 之后的每天都从今日视图消失。本函数把一条**过期未完成**的重复待办换算成 [day] 视图
- * 的显示副本（date/due/endAt 挪到那天、done=false），仅当——
- * 它不在当日列表（id 不在 [presentIds]）、那天没被 excludedDates 例外、
- * 且按重复规则**那天命中相位**（Recurrence.parseTodoRule + occurrences 统一判）。
- * 勾这个副本走 completeTodo 的普通滚期路径（副本 date=那天），单行模型不变。
- * 返回 null = 那天不显示。
- */
-internal fun overdueDayView(
-    t: Todo,
-    day: LocalDate,
-    dayKey: Long,
-    presentIds: Set<Long>,
-    excludedDates: Set<Long>
-): Todo? {
-    if (t.id in presentIds) return null
-    if (dayKey in excludedDates) return null
-    if (t.done || t.trashed || t.date <= 0 || t.date >= dayKey) return null
-    if (!t.permanent && t.repeatEnd in 1 until dayKey) return null
-    val rec = Recurrence.parseTodoRule(t)
-    if (!rec.repeats) return null
-    val anchor = t.date.toLocalDate()
-    if (rec.occurrences(anchor, day, day).isEmpty()) return null
-    // due/endAt 只搬「一天内的时刻」，日期换成本视图那天（dayView 同法）
-    val timeOf = { ms: Long ->
-        java.time.Instant.ofEpochMilli(ms).atZone(AppTime.zone).toLocalTime()
-    }
-    val dur = if (t.endAt > 0 && t.due > 0) t.endAt - t.due else 0L
-    val newDue = t.due.takeIf { it > 0 }
-        ?.let { day.atTime(timeOf(it)).atZone(AppTime.zone).toInstant().toEpochMilli() } ?: 0L
-    return t.copy(
-        date = dayKey,
-        due = newDue,
-        endAt = if (newDue > 0 && dur > 0) newDue + dur else 0L
-    )
-}
 
 /**
  * 一条完成流水还原成「那一天」的**已勾选显示副本**：日期/时段挪到流水当天，done=true。
@@ -139,52 +127,6 @@ internal fun completedDayView(live: Todo, log: TodoDoneLog): Todo? {
         due = newDue,
         endAt = if (newDue > 0 && dur > 0) newDue + dur else 0L
     )
-}
-
-/**
- * 完成一份实例后的**滚期目标日**（2026-11-04 用户「切到昨天点循环待办，出现一模一样的待办」）。
- *
- * 旧行为 `nextAfter(anchor, today)` 有一个洞：补**过去某天**的欠账副本时（completedOn < today），
- * 滚期从「今天之后」起算 → 直接跳到明天，**把今天的实例吞掉**；且完成流水无幂等，重复点按
- * 会在同一天堆叠 N 条一模一样的流水（真机取证：背单词 date 滚到 11-05、11-03 有 4 条
- * 一模一样的 doneLog，视图上就是一排复制体）。
- *
- * 现在按「被完成的那份实例」起算（completedOn），再夹一刀**永不早于今天**：
- *  · 补昨天的账 → 今天（今天的实例仍然待办）；
- *  · 完成今天的 → 明天（原语义不变）；
- *  · 补三天前的账（中间的欠账按单行模型折叠）→ 今天；
- *  · 例外表跳过，但跳完仍夹 ≥今天（今天若被例外掉则顺延到下一个非例外日）。
- * 周内例外：夹到今天可能落在规则允许的星期之外（如「每周一」夹到周四）——单行滚期模型
- * 下这是有意的：行必须落在可行动的日子，下次完成会再滚回下一个合法日。
- *
- * 2026-11-04 第二次修：**锚点不得晚于完成日**。此前锚点用行日期，而重复待办的行在每次
- * 勾选后已经滚到下一期；补昨天的账时拿"下一期的行"当锚点 → `nextAfter` 从未来起算，
- * 又跳一期 → 行直接进入未来（背单词 date 一上午被推到 11-06）。未来日期既不满足
- * `byDate(今天)` 也不满足 `overdueRepeating(date<今天)`，首页/计划页/未设置时间胶囊
- * 全部看不到，而且自己永远滚不回来。锚点被推前时按完成日对齐（相位仍交给 [Recurrence]）。
- * 返回 null = 超出重复期限。
- */
-internal fun nextRollTarget(
-    rec: Recurrence,
-    anchor: LocalDate,
-    completedOn: LocalDate,
-    today: LocalDate,
-    excludedDayKeys: Set<Long>
-): LocalDate? {
-    // 系列已结束（repeatEnd < today 且非永久）：直接 null，别让「夹到今天」把过期系列复活
-    val until = rec.untilDayKey.takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it).atZone(AppTime.zone).toLocalDate() }
-    if (until != null && today.isAfter(until)) return null
-    // 锚点（行日期）晚于被完成的那天 = 行已被滚过头，不能从未来起算（否则再跳一期）
-    val phaseAnchor = if (anchor.isAfter(completedOn)) completedOn else anchor
-    var candidate = rec.nextAfter(phaseAnchor, completedOn)
-    var guard = 0
-    while (candidate != null && guard < 60) {
-        if (candidate.isBefore(today)) candidate = today
-        if (AppTime.dayKey(candidate) !in excludedDayKeys) return candidate
-        candidate = rec.nextAfter(phaseAnchor, candidate)
-        guard++
-    }
-    return null
 }
 
 /**
@@ -255,9 +197,14 @@ class PlanRepo(
         // 一个（测试用）项目下，用户删项目时整张课表跟着没了。
         // 日历数据是用户自己的，不该由项目容器决定生死——这里统一写 projectId = 0。
         val id = scheduleDao.upsert(item.copy(projectId = 0).stamped(AppTime.nowMillis()))
-        // 绑定地名优先（placePoi = 地图 POI 名），没有才退回显示地名
+        // 绑定地名优先（placePoi = 地图选中的 POI 名），没有才退回显示地名
         ensurePlaceCategory(item.placePoi.ifBlank { item.place }, item.lat, item.lng)
         if (isNew) runCatching { XpCenter.add(2) }
+        // v59：计划内日程自动留痕（planId>0 才有开销）
+        if (item.planId > 0) {
+            val old = if (isNew) null else scheduleDao.byId(id)
+            traceScheduleChange(old, item.copy(id = id))
+        }
         changed()
         return id
     }
@@ -379,52 +326,45 @@ class PlanRepo(
     // ---------- v54.4-P4：单次与系列分开（发生级操作） ----------
 
     /**
-     * 把行从被挖的那天滚到下一个非例外日；系列没有下一天就保持原样。
-     * 滚动口径与 [completeTodo] 一致（保时刻、endAt 随移、百分比归零），目标夹 ≥今天。
-     */
-    private fun rollTodoOffDay(t: Todo, marks: Set<Long>, date: LocalDate): Todo {
-        if (t.date != AppTime.dayKey(date)) return t
-        val rec = Recurrence.parseTodoRule(t)
-        if (!rec.repeats) return t
-        val next = nextRollTarget(rec, date, date, AppTime.today(), marks) ?: return t
-        val newDue = if (t.due > 0) {
-            val old = java.time.Instant.ofEpochMilli(t.due).atZone(AppTime.zone).toLocalDateTime()
-            next.atTime(old.hour, old.minute).atZone(AppTime.zone).toInstant().toEpochMilli()
-        } else 0L
-        val newEnd = if (t.endAt > 0 && newDue > 0) newDue + (t.endAt - t.due) else 0L
-        val rolledPercent = if (TodoProgress.isEnabled(t.percentDone)) 0 else t.percentDone
-        return t.copy(date = AppTime.dayKey(next), due = newDue, endAt = newEnd, percentDone = rolledPercent)
-    }
-
-    /**
-     * 重复待办「仅删这一份」：那天进例外日，行停在那天就滚到下一个非例外日。
-     * 不生成副本——那天的这一份从此不存在，系列按自己的节奏继续。
+     * 重复待办「仅删这一份」：那天进 excludedDates（**实例模型下不滚模板行**——模板 `date` 是
+     * 系列锚点，滚动它会移动整条系列的相位，比原 bug 更糟）。顺带清掉那天万一已有的完成流水/
+     * 百分比/监督卡/数据记录（删掉的那一份不该在统计里留痕）。非重复待办「删这一份」= 整条删除。
      */
     suspend fun excludeTodoOccurrence(t: Todo, date: LocalDate) {
         val dayKey = AppTime.dayKey(date)
+        val template = todoDao.byId(t.id) ?: return
+        if (template.repeatType.isBlank() || template.repeatType == "none") { deleteTodo(template.id); return }
         val now = AppTime.nowMillis()
-        val marks = t.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toMutableSet()
+        val marks = template.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toMutableSet()
         if (!marks.add(dayKey)) return
-        val row = rollTodoOffDay(t, marks, date)
-        todoDao.update(row.copy(excludedDates = marks.joinToString(",") { it.toString() }).stamped(now))
+        todoDao.update(template.copy(excludedDates = marks.joinToString(",") { it.toString() }).stamped(now))
+        clearDayProgress(template.id, date)
         changed()
     }
 
     /**
-     * 重复待办「仅改/仅挪这一份」：例外日 + 行滚走 + 生成那天的**单次副本**（repeatType=none），
-     * 返回副本 id——之后对副本的任何编辑都只影响这一份，系列继续自己的节奏。
-     * （行不滚走会跟副本同天同屏，出现两行一模一样。）
+     * 重复待办「仅改/仅挪这一份」：那天进 excludedDates + 生成那天的**单次副本**（repeatType=none）。
+     * 实例模型下不滚模板行（同上，滚会移动整条系列相位）。副本以「那天已解析的实例」t 为蓝本——
+     * `t.date` 已是那天、`due/endAt` 已按那天平移、`done/percent` 反映当天状态，拆出来的就是"这一份"的当前态。
      */
     suspend fun splitTodoOccurrence(t: Todo, date: LocalDate): Long {
         val dayKey = AppTime.dayKey(date)
+        val template = todoDao.byId(t.id) ?: return t.id
+        if (template.repeatType.isBlank() || template.repeatType == "none") return template.id
         val now = AppTime.nowMillis()
-        val marks = t.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toMutableSet()
+        val marks = template.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toMutableSet()
         marks.add(dayKey)
-        val row = rollTodoOffDay(t, marks, date)
-        todoDao.update(row.copy(excludedDates = marks.joinToString(",") { it.toString() }).stamped(now))
+        todoDao.update(template.copy(excludedDates = marks.joinToString(",") { it.toString() }).stamped(now))
+        // 以"这一天已解析的实例"为蓝本生成单次副本：保留当天完成/进度/时段，只把 id/repeatType 改掉。
         val newId = todoDao.upsert(
-            t.copy(id = 0, date = dayKey, repeatType = "none", excludedDates = "", done = false, doneAt = 0).stamped(now)
+            t.copy(
+                id = 0, date = dayKey, repeatType = "none", excludedDates = "",
+                planId = template.planId, habitKey = template.habitKey,
+                done = t.done, doneAt = t.doneAt, percentDone = t.percentDone
+            ).stamped(now)
         )
+        // 原模板在那天的流水清掉（副本用行状态承载那天）
+        clearDayProgress(template.id, date)
         changed()
         return newId
     }
@@ -466,8 +406,14 @@ class PlanRepo(
         // 2026-11-19：**所有保存的唯一闸口**——日期越过系列截止时一律收回截止日
         // （编辑器保存 / 长按改期 / AI 工具 / 待办导入四条路都从这里过，见 clampIntoSeries）。
         val safe = clampIntoSeries(item)
+        val isNew = item.id == 0L
         val id = todoDao.upsert(safe.copy(projectId = 0).stamped(AppTime.nowMillis()))
         ensurePlaceCategory(item.placePoi.ifBlank { item.place }, item.lat, item.lng)
+        // v59：计划内待办自动留痕（planId>0 才有开销）
+        if (item.planId > 0) {
+            val old = if (isNew) null else todoDao.byId(id)
+            traceTodoChange(old, item.copy(id = id))
+        }
         changed()
         return id
     }
@@ -536,9 +482,293 @@ class PlanRepo(
     }
 
     suspend fun activeTodos(): List<Todo> = todoDao.active()
+
+    // ---------- v59（2026-11-28 计划整合 P1）：专项计划工作区 ----------
+    //
+    // 定位：Plan 只是归组/目标/版本元数据，Todo/Schedule 仍是唯一执行实体。
+    // 两个硬约束：
+    //  ① 归档计划只解绑（items.planId=0），绝不级联删任务（v40 课表事故教训）；
+    //  ② 任何 planId>0 的写入都自动留 PlanChange——UI 手动改也记（actor=user），
+    //    这是「用户在 UI 改完、AI 下轮不用重新解释」的数据基础。
+
+    private val planDao get() = db.planDao()
+    private val planChangeDao get() = db.planChangeDao()
+
+    /** 当前写操作的行为人（默认 user）。AI 工具用 [withPlanActor] 包一层，UI 不用包。 */
+    private val planActorLocal = ThreadLocal<Pair<String, Long>?>()
+
+    suspend fun <T> withPlanActor(actor: String, sessionId: Long, block: suspend () -> T): T =
+        kotlinx.coroutines.withContext(
+            planActorLocal.asContextElement(actor to sessionId)
+        ) { block() }
+
+    private fun currentPlanActor(): Pair<String, Long> = planActorLocal.get() ?: ("user" to 0L)
+
+    suspend fun planById(id: Long): Plan? = if (id <= 0) null else planDao.byId(id)
+    suspend fun activePlans(): List<Plan> = planDao.active()
+    suspend fun allPlans(): List<Plan> = planDao.all()
+
+    /** 计划当前内容（实时读，不是快照——会话面板与 AI 共用这一份） */
+    suspend fun planTodosOf(planId: Long): List<Todo> = todoDao.ofPlan(planId)
+    suspend fun planSchedulesOf(planId: Long): List<Schedule> = scheduleDao.ofPlan(planId)
+    suspend fun planChangesOf(planId: Long, limit: Int = 10): List<PlanChange> =
+        planChangeDao.ofPlan(planId, limit)
+
+    suspend fun createPlan(
+        title: String,
+        goal: String = "",
+        projectId: Long = 0,
+        originSessionId: Long = 0,
+        startDay: Long = 0,
+        endDay: Long = 0
+    ): Long {
+        val now = AppTime.nowMillis()
+        val id = planDao.upsert(
+            Plan(
+                title = title.trim(), goal = goal, projectId = projectId,
+                originSessionId = originSessionId, startDay = startDay, endDay = endDay,
+                uid = java.util.UUID.randomUUID().toString(), createdAt = now, updatedAt = now
+            )
+        )
+        changed()
+        return id
+    }
+
+    /** 计划元数据修改（标题/目标/状态）——同样留变更 */
+    suspend fun updatePlanMeta(plan: Plan, summary: String) {
+        val old = planDao.byId(plan.id) ?: return
+        planDao.upsert(plan.copy(updatedAt = AppTime.nowMillis()))
+        recordPlanChange(plan.id, summary, "{\"op\":\"update_plan\",\"title\":\"" + plan.title + "\"}", old.revision)
+    }
+
+    /**
+     * 归档计划：**只解绑，不删任务**。items 的 planId 置 0 后任务回到全局计划页，
+     * 打卡流水/历史一条不动。计划本身保留（archived），可回看变更历史。
+     */
+    suspend fun archivePlan(planId: Long) {
+        val plan = planDao.byId(planId) ?: return
+        planDao.detachTodos(planId)
+        planDao.detachSchedules(planId)
+        planDao.setStatus(planId, "archived", AppTime.nowMillis(), AppTime.nowMillis())
+        recordPlanChange(planId, "归档计划「" + plan.title + "」（任务已解绑，未删除）",
+            "{\"op\":\"archive_plan\"}", plan.revision)
+    }
+
+    /** 把既有待办/日程归入计划（历史散计划归组的入口）。幂等：已在本计划的重做无操作。 */
+    suspend fun attachTodoToPlan(todoId: Long, planId: Long): Boolean {
+        val t = todoDao.byId(todoId) ?: return false
+        if (t.planId == planId) return true
+        saveTodo(t.copy(planId = planId))
+        return true
+    }
+
+    suspend fun attachScheduleToPlan(scheduleId: Long, planId: Long): Boolean {
+        val s = scheduleDao.byId(scheduleId) ?: return false
+        if (s.planId == planId) return true
+        saveSchedule(s.copy(planId = planId))
+        return true
+    }
+
+    /** 记录一条计划变更并推进 revision。opsJson 由调用方给操作明细。 */
+    private suspend fun recordPlanChange(planId: Long, summary: String, opsJson: String, baseRevision: Int? = null) {
+        val plan = planDao.byId(planId) ?: return
+        val (actor, sessionId) = currentPlanActor()
+        val base = baseRevision ?: plan.revision
+        val next = base + 1
+        val now = AppTime.nowMillis()
+        planDao.upsert(plan.copy(revision = next, updatedAt = now))
+        planChangeDao.insert(
+            PlanChange(
+                planId = planId, sessionId = sessionId, actor = actor,
+                baseRevision = base, newRevision = next, summary = summary,
+                opsJson = opsJson, createdAt = now
+            )
+        )
+        changed()
+    }
+
+    /** saveTodo/saveSchedule 的自动留痕：只对 planId>0 的项，普通待办零开销。 */
+    private suspend fun traceTodoChange(old: Todo?, new: Todo) {
+        if (new.planId <= 0) return
+        val op = if (old == null) "create_todo" else "update_todo"
+        val summary = if (old == null) "新增待办「" + new.title + "」"
+        else if (old.title != new.title) "待办「" + old.title + "」改名为「" + new.title + "」"
+        else "更新待办「" + new.title + "」"
+        val ops = buildString {
+            append("{\"op\":\"").append(op).append("\",\"id\":").append(new.id)
+            append(",\"title\":\"").append(new.title.replace("\"", "'")).append("\"")
+            if (old != null && old.date != new.date) append(",\"date\":").append(new.date)
+            if (old != null && old.due != new.due) append(",\"due\":").append(new.due)
+            if (old != null && old.supervisionEnabled != new.supervisionEnabled)
+                append(",\"supervision\":").append(new.supervisionEnabled)
+            append("}")
+        }
+        recordPlanChange(new.planId, summary, ops)
+    }
+
+    private suspend fun traceScheduleChange(old: Schedule?, new: Schedule) {
+        if (new.planId <= 0) return
+        val op = if (old == null) "create_schedule" else "update_schedule"
+        val summary = if (old == null) "新增日程「" + new.title + "」"
+        else if (old.title != new.title) "日程「" + old.title + "」改名为「" + new.title + "」"
+        else "更新日程「" + new.title + "」"
+        val ops = buildString {
+            append("{\"op\":\"").append(op).append("\",\"id\":").append(new.id)
+            append(",\"title\":\"").append(new.title.replace("\"", "'")).append("\"")
+            if (old != null && old.start != new.start) append(",\"start\":").append(new.start)
+            append("}")
+        }
+        recordPlanChange(new.planId, summary, ops)
+    }
+
+    /** v58（计划整合 P0）：全部未回收日程（AI 建草稿前对正式表查重用；Long.MAX_VALUE=全部） */
+    suspend fun schedulesActiveUntil(rangeEnd: Long): List<Schedule> = scheduleDao.activeUntil(rangeEnd)
     suspend fun scheduleCount(): Int = scheduleDao.count()
+
+    // ---------- v60（2026-11-28 计划整合 P2）：习惯身份与跨段聚合 ----------
+    //
+    // 痛点：AI 多轮重建/手动复制让「背单词」碎成几个不同 todoId，打卡面板按 todoId
+    // 分别显示，历史断续。现在给 todos 加 habitKey，同 key 的多段在统计层合并成一份
+    // 账本（历史 SupervisionCheck/CheckinRecord 不动，仍按原 todoId 存）。不建独立
+    // habits 表——轻量身份列即可，避免第二套习惯系统。
+
+    /** 习惯分组：把监督待办按 habitKey 折叠。空 key 各自独立（兼容无身份的旧待办）。 */
+    suspend fun habitGroups(): List<HabitGroup> {
+        val sup = todoDao.supervisionTodos()
+        // 空 key 逐条成组；非空 key 合并
+        val byKey = sup.groupBy { it.habitKey.ifBlank { "solo-${it.id}" } }
+        return byKey.map { (key, todos) ->
+            val active = todos.firstOrNull { !it.done && (it.date <= 0 || it.date >= AppTime.dayKey(AppTime.today()) || it.permanent || it.repeatType != "none") }
+                ?: todos.first()
+            HabitGroup(
+                habitKey = if (key.startsWith("solo-")) "" else key,
+                title = active.title,
+                todos = todos.sortedByDescending { it.updatedAt },
+                activeTodo = active
+            )
+        }.sortedBy { it.title }
+    }
+
+    /** 同习惯的全部 Todo（含已完成/归档段，统计用） */
+    suspend fun todosOfHabit(habitKey: String): List<Todo> =
+        if (habitKey.isBlank()) emptyList() else todoDao.ofHabit(habitKey)
+
+    /**
+     * 跨段合并账本：把同 habitKey 的多段 SupervisionCheck/CheckinRecord 按**日期**合并。
+     * 同一天多段 → 取最早那次（按时优先）；应打日 = 各段 expectedDays 的并集。
+     * 历史流水不重写 todoId，只在统计层合并——既不丢数据也不动存储。
+     */
+    suspend fun checkinLedgerForHabit(habitKey: String): List<CheckinDay> {
+        if (habitKey.isBlank()) return emptyList()
+        val todos = todoDao.ofHabit(habitKey)
+        if (todos.isEmpty()) return emptyList()
+        val today = AppTime.today()
+        // 合并 checks: date → 最早 at（按时那段优先）
+        val allChecks = todos.flatMap { supervisionDao.ofTodo(it.id) }
+        val checkMap = allChecks.groupBy { it.date }
+            .mapValues { e -> e.value.minOf { c -> c.at } }
+        // records: date → 任一（多段同天取第一条）
+        val recMap = todos.flatMap { checkinDao.ofTodo(it.id) }
+            .associateBy { it.date }
+        // 每天真实进度%（跨段合并，同天取任一）：percent 习惯的「那天真相」
+        val pctMap = runCatching {
+            todos.flatMap { percentDao.ofTodo(it.id, 2000) }.associate { it.date to it.percent }
+        }.getOrDefault(emptyMap())
+        // 范围：最早段 origin 到今天
+        val originDates = todos.mapNotNull { it.createdAt.takeIf { c -> c > 0 }?.toLocalDate() } +
+            allChecks.map { it.date.toLocalDate() } +
+            todos.mapNotNull { it.date.takeIf { d -> d > 0 }?.toLocalDate() }
+        val origin = originDates.minOrNull() ?: today.minusDays(MAX_LEDGER_LOOKBACK_DAYS)
+        val start = maxOf(today.minusDays(MAX_LEDGER_LOOKBACK_DAYS), origin)
+        val end = today
+        // 任一段 daily/permanent → 按逐日账本；否则按 expectedDays 并集
+        val daily = todos.any { it.permanent || it.repeatType == "daily" }
+        if (daily) {
+            return CheckinLedger.build(start, end, checkMap, recMap, pctMap, AppTime.zone)
+        }
+        val expected = todos.flatMap {
+            CheckinLedger.expectedDays(it, supervisionDao.ofTodo(it.id), today, MAX_LEDGER_LOOKBACK_DAYS)
+        }.toSet()
+        val keys = (checkMap.keys + recMap.keys + expected).toSortedSet()
+        val todayKey = AppTime.dayKey(today)
+        return keys.toList().asReversed().map { key ->
+            val at = checkMap[key]
+            val delay = at?.let { CheckinLedger.delayDays(key, it, AppTime.zone) } ?: 0
+            CheckinDay(
+                date = key,
+                dayNo = java.time.temporal.ChronoUnit.DAYS.between(start, key.toLocalDate()).toInt() + 1,
+                state = when {
+                    at == null && key == todayKey -> CheckinDay.PENDING
+                    at == null -> CheckinDay.MISSED
+                    delay > 0 -> CheckinDay.LATE
+                    else -> CheckinDay.DONE
+                },
+                delayDays = delay,
+                credit = if (at == null) 0 else CheckinLedger.credit(delay),
+                record = recMap[key],
+                percent = pctMap[key]
+            )
+        }
+    }
+
+    /** 设习惯身份（单条）。merge 操作的底层。 */
+    suspend fun assignHabitKey(todoId: Long, habitKey: String) {
+        todoDao.setHabitKey(todoId, habitKey, AppTime.nowMillis())
+        changed()
+    }
+
+    /**
+     * 合并多个待办成同一习惯：生成共享 key 写到各 todo。用户/AI 显式确认才调
+     * （不按标题猜）。历史打卡不动；之后统计层自动跨段聚合。
+     */
+    suspend fun mergeHabit(todoIds: List<Long>): String {
+        require(todoIds.isNotEmpty()) { "mergeHabit 至少一个 id" }
+        val key = "h-" + java.util.UUID.randomUUID().toString().take(8)
+        val now = AppTime.nowMillis()
+        todoIds.forEach { todoDao.setHabitKey(it, key, now) }
+        changed()
+        return key
+    }
     suspend fun todoCount(): Int = todoDao.count()
     suspend fun todoDoneCount(): Int = todoDao.doneCount()
+
+    /**
+     * 全史实例统计（AI data_history todo 分支的唯一口径）。见 [HistoryStats]。
+     *
+     * 应完成日一律用 [TodoInstances.materializeDates]（与某天视图/日历同引擎，含 excludedDates/相位/截止），
+     * 完成日一律取 doneLog（completeTodo/setDayProgress/backfill 都写它，undo 都删它 = 唯一完成事实）。
+     * 跨全部未删除待办、封顶 [lookbackDays] 天，聚合 expected/done；完成率交给调用方算，避免再分裂。
+     */
+    suspend fun historyStats(lookbackDays: Int = 365): HistoryStats {
+        val today = AppTime.today()
+        val span = lookbackDays.coerceIn(1, 3650)
+        val from = today.minusDays((span - 1).toLong())
+        val fromKey = AppTime.dayKey(from)
+        val todayKey = AppTime.dayKey(today)
+        val all = todoDao.all()
+        val live = all.filter { !it.trashed }
+        val oneOffCount = live.count { it.repeatType.isBlank() || it.repeatType == "none" }
+        val doneByTodo = doneLogDao.between(fromKey, todayKey)
+            .groupBy { it.todoId }
+            .mapValues { e -> e.value.map { it.date }.toSet() }
+        var expected = 0
+        var done = 0
+        for (t in live) {
+            val days = TodoInstances.materializeDates(t, from, today)
+            if (days.isEmpty()) continue
+            expected += days.size
+            doneByTodo[t.id]?.let { ds -> done += days.count { it in ds } }
+        }
+        return HistoryStats(
+            series = live.size,
+            oneOff = oneOffCount,
+            repeating = live.size - oneOffCount,
+            trashed = all.size - live.size,
+            expected = expected,
+            done = done,
+        )
+    }
+
     /**
      * 「某天」的待办视图（提醒排程 / 今日与多天总览组件 / 编辑器冲突检查用）。
      * 2026-11-03 与 [loadDay] 对齐为同一口径（此前只按 date 精确匹配，同为
@@ -547,20 +777,24 @@ class PlanRepo(
      * ②当日完成流水还原的显示副本（今天勾过的滚期件此前计入不了 done）；
      * ③过期未勾重复待办、今天命中相位的显示副本（见 [overdueDayView]）。
      */
-    suspend fun todosOfDay(dayKey: Long): List<Todo> {
-        val day = dayKey.toLocalDate()
-        val excludedOf = { t: Todo -> t.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toSet() }
-        val direct = todoDao.byDate(dayKey).filter { dayKey !in excludedOf(it) }
-        val presentIds = direct.map { it.id }.toSet().toMutableSet()
-        val rolledViews = doneLogDao.rolledOffBetween(dayKey, dayKey).mapNotNull { log ->
-            // 同 loadDay：已删除的行不还原（「背单词无法删除」的幽灵副本源头）
-            todoDao.byId(log.todoId)?.let { completedDayView(it, log) }
+    suspend fun todosOfDay(dayKey: Long): List<Todo> = dayInstances(dayKey)
+
+    /**
+     * 某区间内每一天的实例行（按天展开；供计划页「7天/30天/全部」分组折叠用）。
+     * 逐天复用 [dayInstances] 的同一套判定（isActiveOn + resolveDay + 当天流水），
+     * 所以和首页/打卡完全同源。区间由调用方控制（计划页 all 用 90 天窗口，避免撑爆）。
+     */
+    suspend fun todosBetween(fromDayKey: Long, toDayKey: Long): List<Todo> {
+        if (toDayKey < fromDayKey) return emptyList()
+        val out = ArrayList<Todo>()
+        var d = fromDayKey.toLocalDate()
+        val end = toDayKey.toLocalDate()
+        var guard = 0
+        while (!d.isAfter(end) && guard < 400) {
+            out += dayInstances(AppTime.dayKey(d))
+            d = d.plusDays(1); guard++
         }
-        rolledViews.forEach { presentIds.add(it.id) }
-        val overdue = todoDao.overdueRepeating(dayKey).mapNotNull { t ->
-            overdueDayView(t, day, dayKey, presentIds, excludedOf(t))
-        }
-        return withDayPercent(direct + rolledViews + overdue, dayKey)
+        return out
     }
     suspend fun trashedTodos(): List<Todo> = todoDao.trashed()
     suspend fun restoreTodo(id: Long) {
@@ -611,17 +845,22 @@ class PlanRepo(
             // 2026-11-14：行上百分比一并**清空**（TodoProgress.undoRollbackPercent）——
             // 用户定稿「撤销打卡后百分比与胶囊都要清空」：撤销后留个 80% 的填充分不清
             // 是撤销成功还是没生效（时间轴暗色没了、胶囊却还填着）。未启用（-1）原样。
-            todoDao.update(
-                // 2026-11-19：写回前必须收回系列内 —— 撤销一条「系列之外那天」的完成
-                // （今天的显示副本、已结束系列今天补的卡）会把行钉在今天，见 clampIntoSeries。
-                clampIntoSeries(
+            // 2026-11-30 根治重构：模板行不再滚动。撤销 = 只删那天的流水（上面已删）。
+            // 非重复待办仍需把行上 done 翻回（行即实例）；重复模板行保持不动，那天完成态由流水决定。
+            if (todo.repeatType == "none" || todo.repeatType.isBlank()) {
+                todoDao.update(
                     todo.copy(
                         done = false, doneAt = 0,
                         percentDone = TodoProgress.undoRollbackPercent(todo.percentDone)
-                    )
-                ).stamped(now)
-            )
+                    ).stamped(now)
+                )
+            }
             changed()
+            return todoDao.byId(todo.id)
+        }
+        // 2026-12-02：percent 习惯的「打卡」必须带真实进度，**禁止 0%**（0% 打卡没意义且会污染当天进度）。
+        // 未开百分比(-1)不受限；这里只兜底挡住「开了百分比但进度≤0」的打卡（UI 也置灰按钮）。
+        if (TodoProgress.isEnabled(todo.percentDone) && todo.percentDone <= 0) {
             return todoDao.byId(todo.id)
         }
         // 2026-11-04 幂等（用户「点一下出现一个一模一样的待办」）：同 (todoId, dayKey)
@@ -635,7 +874,14 @@ class PlanRepo(
         // 兜底 runCatching：流水是辅助数据，写失败也不能把打卡带崩（曾因此闪退）。
         if (TodoProgress.isEnabled(todo.percentDone)) {
             runCatching {
-                percentDao.replace(TodoPercentLog(todoId = todo.id, date = dayKey, percent = todo.percentDone, at = now))
+                // 2026-11-30「设 15% 打卡后显示 0%」根修：打卡**不该覆盖当天已设好的百分比流水**。
+                // 浮层是「先 setPercentDone(所选天,15) 再打卡」；打卡若拿行上旧值（且滚期会把行
+                // percentDone 归零，见本函数下方 rolledPercent）回写当日流水，就把刚设的 15% 冲成 0%。
+                // 当天已有值就保留，绝不覆盖。
+                val exists = percentDao.ofDay(dayKey).any { it.todoId == todo.id }
+                if (!exists) {
+                    percentDao.replace(TodoPercentLog(todoId = todo.id, date = dayKey, percent = todo.percentDone, at = now))
+                }
             }
         }
         runCatching { XpCenter.add(3) }
@@ -649,54 +895,13 @@ class PlanRepo(
                 checkinDao.insert(CheckinFormat.blank(todo, dayKey, now))
             }
         }
-        val next: Todo? = if (todo.repeatType != "none") {
-            val nextDate = nextOccurrence(todo, onDate) ?: run {
-                // 超出重复期限：标记完成。
-                // 2026-11-19：这里的 todo 可能是「今天的显示副本」（date=今天），而系列已结束
-                // —— 原样写回就把截止 11/7 的行钉在 11/19，此后谁也滚不动它（见 clampIntoSeries）。
-                todoDao.update(clampIntoSeries(todo.copy(done = true, doneAt = now)).stamped(now))
-                null
-            }
-            if (nextDate != null) {
-                val newDue = if (todo.due > 0) {
-                    val oldDue = java.time.Instant.ofEpochMilli(todo.due).atZone(AppTime.zone).toLocalDateTime()
-                    nextDate.atTime(oldDue.hour, oldDue.minute).atZone(AppTime.zone).toInstant().toEpochMilli()
-                } else 0
-                // 时间段滚动：保持时长不变（endAt = 新开始 + 原时长）
-                val newEndAt = if (todo.endAt > 0 && newDue > 0) newDue + (todo.endAt - todo.due) else 0
-                // 2026-11-04：新一期从 0% 起（启用百分比时）。此前把上一期的 65% 带进明天，
-                // 明天的胶囊一睁眼就是「65%」——进度是每个打卡日各自的事实。
-                // 启停状态（-1/≥0）保留，只把值归零。
-                val rolledPercent = if (TodoProgress.isEnabled(todo.percentDone)) 0 else todo.percentDone
-                val rolled = todo.copy(
-                    date = AppTime.dayKey(nextDate), due = newDue, endAt = newEndAt,
-                    done = false, doneAt = 0, percentDone = rolledPercent
-                )
-                todoDao.update(rolled.stamped(now))
-                rolled
-            } else null
-        } else {
-            todoDao.update(clampIntoSeries(todo.copy(done = true, doneAt = now)).stamped(now))
-            todoDao.byId(todo.id)
+        // 2026-11-30 根治重构：**不再滚期**。完成只写当天流水（doneLog/percent/supervision 上面已写），
+        // 模板行 date/done 不再前进；非重复待办才直接在行上置 done。
+        if (todo.repeatType == "none" || todo.repeatType.isBlank()) {
+            todoDao.update(todo.copy(done = true, doneAt = now).stamped(now))
         }
         changed()
-        return next
-    }
-
-    /**
-     * 下一次重复出现日（统一 Recurrence 引擎，跳过例外日）；null 表示已超出期限。
-     *
-     * [completedOn] = 被完成的那份**实例**的日期（补昨天的账就是昨天），不是行日期：
-     * 行在每次勾选后已经滚到下一期，拿它当"从哪天之后"会再跳一期（见 [nextRollTarget]）。
-     * 锚点（相位参照）仍取行日期，`nextRollTarget` 内部会把它夹到不晚于完成日。
-     */
-    private fun nextOccurrence(todo: Todo, completedOn: LocalDate): LocalDate? {
-        val today = AppTime.today()
-        val excluded = todo.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toSet()
-        val anchor = if (todo.date > 0) todo.date.toLocalDate() else completedOn
-        val rec = Recurrence.parseTodoRule(todo)
-        if (!rec.repeats) return null
-        return nextRollTarget(rec, anchor, completedOn, today, excluded)
+        return todoDao.byId(todo.id)
     }
 
     /** 打卡监督统计（连续天数等） */
@@ -778,10 +983,13 @@ class PlanRepo(
         if (checks.isEmpty() && todo.date <= 0) return emptyList()
         val checkMap = checks.associate { it.date to it.at }
         val recMap = checkinDao.ofTodo(todo.id).associateBy { it.date }
+        // 每天真实进度%：percent 习惯的「那天真相」就是它（优先于迟到信用分展示，两处才一致）
+        val pctMap = runCatching { percentDao.ofTodo(todo.id, 2000).associate { it.date to it.percent } }
+            .getOrDefault(emptyMap())
         val (start, end) = ledgerRange(todo, checks.minOfOrNull { it.date })
         val daily = todo.permanent || todo.repeatType == "daily"
         if (daily) {
-            return CheckinLedger.build(start, end, checkMap, recMap, AppTime.zone)
+            return CheckinLedger.build(start, end, checkMap, recMap, pctMap, AppTime.zone)
         }
         val expected = expectedDays(todo, checks)
         // 各行：应完成日 ∪ 实际有记录的日子
@@ -802,7 +1010,8 @@ class PlanRepo(
                 },
                 delayDays = delay,
                 credit = if (at == null) 0 else CheckinLedger.credit(delay),
-                record = recMap[key]
+                record = recMap[key],
+                percent = pctMap[key]
             )
         }
     }
@@ -828,6 +1037,56 @@ class PlanRepo(
         record?.let {
             checkinDao.deleteOfDay(todoId, dayKey)
             checkinDao.insert(it.copy(todoId = todoId, date = dayKey, at = at))
+        }
+        // 2026-12-02：percent 习惯的「补交」也要记当天进度%——否则进度掉 0/回退成迟到信用分，
+        // 首页与计划页两处不一致。取「那天已有进度」优先，否则用当前行上的进度；≤0 不写（禁止 0%）。
+        val t = todoDao.byId(todoId)
+        if (t != null && TodoProgress.isEnabled(t.percentDone)) {
+            val existing = runCatching {
+                percentDao.ofTodo(todoId, 2000).firstOrNull { it.date == dayKey }?.percent
+            }.getOrNull()
+            val pct = existing ?: t.percentDone
+            if (pct > 0) runCatching {
+                percentDao.replace(TodoPercentLog(todoId = todoId, date = dayKey, percent = pct, at = at))
+            }
+        }
+        changed()
+    }
+
+    /**
+     * 2026-12-03 简化（用户「这就一列表的事」）：percent 习惯的「某天」只用一个进度%表达。
+     * 设某天进度并算完成（>0）；≤0 视为未打卡 → 转 [clearDayProgress]（禁止 0%）。
+     * 不再走"补交/数据记录/迟到信用分"那套。首页/计划页/统计都读同一份 percentLog，天然一致。
+     */
+    suspend fun setDayProgress(todoId: Long, date: LocalDate, percent: Int) {
+        val p = percent.coerceIn(0, 100)
+        if (p <= 0) { clearDayProgress(todoId, date); return }
+        val dayKey = AppTime.dayKey(date)
+        val now = AppTime.nowMillis()
+        val t = todoDao.byId(todoId) ?: return
+        doneLogDao.deleteOfDay(todoId, dayKey)
+        doneLogDao.insert(TodoDoneLog(todoId = todoId, title = t.title, date = dayKey, at = now))
+        runCatching { percentDao.replace(TodoPercentLog(todoId = todoId, date = dayKey, percent = p, at = now)) }
+        if (t.supervisionEnabled) {
+            supervisionDao.deleteCheck(todoId, dayKey)
+            supervisionDao.insert(SupervisionCheck(todoId = todoId, date = dayKey, at = now))
+        }
+        changed()
+    }
+
+    /** percent 习惯：清掉某天（完成流水 + 百分比 + 监督卡 + 数据记录）；非重复行若正好是这天也复位。 */
+    suspend fun clearDayProgress(todoId: Long, date: LocalDate) {
+        val dayKey = AppTime.dayKey(date)
+        val now = AppTime.nowMillis()
+        val t = todoDao.byId(todoId) ?: return
+        doneLogDao.deleteOfDay(todoId, dayKey)
+        percentDao.deleteOfDay(todoId, dayKey)
+        supervisionDao.deleteCheck(todoId, dayKey)
+        checkinDao.deleteOfDay(todoId, dayKey)
+        if ((t.repeatType == "none" || t.repeatType.isBlank()) && t.date == dayKey && t.done) {
+            todoDao.update(
+                t.copy(done = false, doneAt = 0, percentDone = TodoProgress.undoRollbackPercent(t.percentDone)).stamped(now)
+            )
         }
         changed()
     }
@@ -949,7 +1208,7 @@ class PlanRepo(
             val ledger = CheckinLedger.build(
                 start, end,
                 supervisionDao.ofTodo(t.id).associate { it.date to it.at },
-                emptyMap(), AppTime.zone
+                emptyMap(), emptyMap(), AppTime.zone
             )
             SupervisionOverview(
                 todoId = t.id, title = t.title,
@@ -1162,80 +1421,33 @@ class PlanRepo(
 
     // ---------- 聚合 ----------
 
+    /**
+     * 某天的全部**实例行**（单一来源：模板 + isActiveOn + resolveDay + 当天边表流水）。
+     * 模板行不再滚动；done/percent 直接取自当天流水（doneLog/percentLog），不再三路合成。
+     */
+    private suspend fun dayInstances(dayKey: Long): List<Todo> {
+        val doneByTodo = doneLogDao.byDate(dayKey).associate { it.todoId to it.at }
+        val percentByTodo = percentDao.ofDay(dayKey).associate { it.todoId to it.percent }
+        return todoDao.active()
+            .filter { TodoInstances.isActiveOn(it, dayKey) }
+            .map { TodoInstances.resolveDay(it, dayKey, doneByTodo[it.id] ?: 0L, percentByTodo[it.id]) }
+    }
+
     suspend fun loadDay(date: LocalDate): DayBundle {
         val dayKey = AppTime.dayKey(date)
-        val dbTodos = todoDao.byDate(dayKey).filter { t ->
-            dayKey !in t.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toSet()
-        }
-        // 2026-10-29：重复待办勾完就被滚到下一期，原行离开当日列表 —— 用户实测「今天打完卡
-        // 就完全找不到了，连已归档都没有」。这里把当日完成流水里"todoId 已不在当日列表"的行
-        // 还原成**显示副本**（done=true、date=那天、due/endAt 按那天的时刻重算）里，
-        // 当日视图/已归档就能看见并可撤销（撤销走 completeTodo 的 done 分支写回原行）。
-        val rolled = doneLogDao.rolledOffBetween(dayKey, dayKey)
-        // 2026-11-07 用户「背单词无法删除」：删除只是给行打 trashed=1，完成流水还在——
-        // 这里原来不看 trashed，已删的待办照样被流水还原成显示副本，于是它「删了又回来」，
-        // 而且长按删除删的还是同一条已删行 = 纯空操作。只还原**未删除**的行。
-        val rolledViews = rolled.mapNotNull { log ->
-            todoDao.byId(log.todoId)?.let { completedDayView(it, log) }
-        }
-        // 2026-11-03 用户实测「四级背单词设了每天，今天首页没有、『未设置时间计划』也没有」：
-        // 单行滚期模型的 date 只在**勾选时**前进——某天没勾，date 停在那一天，
-        // 之后每天都从今日视图消失（直到 repeatEnd）。补一条漏口：date 已过期、未完成、
-        // 仍在重复期内、未被今天 excludedDates 例外、且按重复规则**今天命中相位**的待办，
-        // 以「今天的显示副本」（date/due/endAt 挪到今天，done=false）并入当日视图。
-        // 勾这个副本与勾今天的正主走同一条 completeTodo 滚期路径（副本 date=今天），
-        // 单行滚期模型不变；看历史天（loadDay 过去日期）时同样能看到当时的欠账。
-        val dayIds = dbTodos.map { it.id }.toSet()
-        val excludedOf = { t: Todo -> t.excludedDates.split(",").mapNotNull { it.trim().toLongOrNull() }.toSet() }
-        val overdueViews = todoDao.overdueRepeating(dayKey).mapNotNull { t ->
-            overdueDayView(t, date, dayKey, dayIds, excludedOf(t))
-        }
+        // 2026-11-30 根治重构：某天视图不再有「正主 + 完成副本 + 欠账副本」三路合并。
+        // 模板行不滚，实例状态（done/percent）取自当天流水（见 dayInstances）；
+        // doneCount 随滚期消失（当日列表已含当天全部实例，无需再补位）。
         return DayBundle(
             date = date,
             schedules = scheduleOccurrences(date, date),
-            todos = withDayPercent(dbTodos + rolledViews + overdueViews, dayKey),
+            todos = dayInstances(dayKey),
             hourTasks = hourTaskDao.byDate(dayKey),
             events = eventDao.byDate(dayKey),
             checks = supervisionDao.byDate(dayKey),
-            // 补位口径：流水里**没能还原成显示副本**的（待办已被删除）才靠 doneCount 计；
-            // 已还原的那些已经进了 todos 的 done 计数，再加一遍就是 200%。
-            doneCount = rolled.size - rolledViews.size
+            doneCount = 0
         )
     }
-    /**
-     * 已完成、但原行已滚到后一期（不在那些天列表里）的历史实例，按显示副本返回。
-     * 计划页「今天/已归档」与首页当天共用；只读展示，不改库。
-     */
-    suspend fun doneOccurrences(fromDayKey: Long, toDayKey: Long): List<Todo> =
-        doneLogDao.rolledOffBetween(fromDayKey, toDayKey).mapNotNull { log ->
-            // 同 loadDay：已删除的行不还原（否则删掉的待办在历史视图里「无法删除」）
-            todoDao.byId(log.todoId)?.let { completedDayView(it, log) }
-        }
-
-    // dayView 已提升为 internal 纯函数 completedDayView（含 trashed 过滤，见其文档）。
-
-    /**
-     * 视图里的百分比按**那一天**的流水显示（2026-11-04「切到昨天填完成率记到今天」）。
-     *
-     * 行上的 percentDone 只代表当前期（今天/下一次）；历史天若拿行值展示，看到的会是
-     * 今天的 65%。所以：启用了百分比的待办，取那天流水；没有流水时——今天退回行值
-     * （今天=当前期），历史天显示 0（那天什么都没记，不能借今天的值）。
-     * 未启用（-1）原样返回，勾选语义不受影响。
-     */
-    private suspend fun withDayPercent(todos: List<Todo>, dayKey: Long): List<Todo> {
-        if (todos.none { TodoProgress.isEnabled(it.percentDone) }) return todos
-        val todayKey = AppTime.dayKey(AppTime.today())
-        val logs = runCatching { percentDao.ofDay(dayKey).associate { it.todoId to it.percent } }
-            .getOrDefault(emptyMap())
-        return todos.map { t ->
-            if (!TodoProgress.isEnabled(t.percentDone)) t
-            else {
-                val v = logs[t.id] ?: if (dayKey == todayKey) t.percentDone else 0
-                if (v == t.percentDone) t else t.copy(percentDone = v)
-            }
-        }
-    }
-
     /**
      * 单行滚期**自愈**（2026-11-04「背单词今天看不到」）：旧 bug 会把重复待办的行滚进未来，
      * 而未来日期在两个当日查询（`byDate(今天)` / `overdueRepeating(date<今天)`）里都不存在，

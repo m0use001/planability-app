@@ -15,11 +15,8 @@ import io.github.m0use001.planability.widget.WidgetPalette
 import io.github.m0use001.planability.widget.countdownCoinBitmap
 import org.junit.Test
 import java.io.File
-import java.time.DayOfWeek
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.ZoneId
-import java.time.temporal.TemporalAdjusters
 
 /**
  * 预览图（previewImage PNG）重生成器——v55 预览审查（2026-11-07），非断言测试。
@@ -64,14 +61,12 @@ class WidgetPreviewShotTest {
     /**
      * 默认摆位真实 dp（provider targetCellWidth/Height，格子 ≈76×69dp，
      * 与 WidgetShotTest 的 4x2=304×138 同一口径）：
-     * clock 4×2 / clock_stacked 2×3 / today 4×3 / range 4×4 / todaystats 4×2 /
-     * screentime 2×1 / countdown 2×2。
+     * clock 4×2 / clock_stacked 2×3 / todaystats 4×2 /
+     * screentime 2×1 / countdown 2×2。（today/range 两席已随组件删除）
      */
     private val sizes = mapOf(
         "clock" to DpSize(304.dp, 138.dp),
         "clock_stacked" to DpSize(152.dp, 207.dp),
-        "today" to DpSize(304.dp, 207.dp),
-        "range" to DpSize(304.dp, 276.dp),
         "todaystats" to DpSize(304.dp, 138.dp),
         "screentime" to DpSize(152.dp, 69.dp),
         "countdown" to DpSize(152.dp, 138.dp),
@@ -87,8 +82,8 @@ class WidgetPreviewShotTest {
     }
 
     /**
-     * 与 `TodayWidget.artColors` 同一套映射，但**绕开 Graph.settings**直接用默认
-     * 拼色方案（经典绿 0 号）——预览资产必须不随模拟器/设备的主题设置漂移。
+     * 与 `artColors` 同一套映射（artColors 现居 WidgetArt.kt），但**绕开 Graph.settings**
+     * 直接用默认拼色方案（经典绿 0 号）——预览资产必须不随模拟器/设备的主题设置漂移。
      * artColors 若改映射，这里要跟（以它为真源）。
      */
     private fun colors(dark: Boolean): WidgetArt.Colors {
@@ -120,32 +115,7 @@ class WidgetPreviewShotTest {
     }
 
     // —— 统一示例数据（各组件一份，字段语义见各 Data 类） ——
-
-    private fun todayData() = WidgetArt.TodayData(
-        dayNumber = "7",
-        weekday = "周六",
-        month = "11月",
-        stats = "待办 2/5 · 日程 3 场 · 专注 45 分",
-        events = listOf(
-            WidgetArt.TodayEvent(
-                WidgetArt.EventKind.TIMED, "项目组会",
-                "${hhmm(14, 30)}–${hhmm(15, 30)}", startMs = ms(14, 30), endMs = ms(15, 30)
-            ),
-            WidgetArt.TodayEvent(
-                WidgetArt.EventKind.TIMED, "线性代数",
-                "${hhmm(15, 50)}–${hhmm(17, 20)}", startMs = ms(15, 50), endMs = ms(17, 20)
-            ),
-        ),
-        emptyText = "未来 1 小时没有安排",
-        nowMs = ms(15, 0),
-        nextText = "",
-        todos = listOf(
-            WidgetArt.TodoLine("交微积分作业", 60),
-            WidgetArt.TodoLine("背单词 50 个", -1),
-            WidgetArt.TodoLine("复习线代第三章", 20)
-        ),
-        todoMore = 0
-    )
+    // todayData()/rangeData()/monthCells() 已随「今日/多天总览」组件删除
 
     private fun statsData() = io.github.m0use001.planability.widget.TodayStatsArt.Data(
         listOf(
@@ -166,35 +136,6 @@ class WidgetPreviewShotTest {
             io.github.m0use001.planability.widget.ScreenTimeArt.Row("49m", "电话", 49)
         ),
         emptyText = "今天还没有使用记录"
-    )
-
-    /** 月档 42 格（周一首）：从 2026-11-01 所在周的周一开始 */
-    private fun monthCells(): List<WidgetArt.MonthCell> {
-        val first = YearMonth.of(2026, 11).atDay(1)
-            .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-        // 事件分布与 today 的故事同源：今天（7 日）日程+待办都在
-        val withEvents = setOf(3, 5, 7, 10, 12, 13, 17, 19, 20, 24, 26)
-        val twoBars = setOf(3, 7, 13, 20)
-        return (0 until 42).map { i ->
-            val d = first.plusDays(i.toLong())
-            val inMonth = d.monthValue == 11
-            val kinds = when {
-                d == anchor -> listOf(0, 2)                       // 日程 + 待办
-                d.dayOfMonth in twoBars && inMonth -> listOf(0, 2)
-                d.dayOfMonth in withEvents && inMonth -> listOf(2)
-                else -> emptyList()
-            }
-            WidgetArt.MonthCell(d.dayOfMonth.toString(), inMonth, d == anchor, kinds)
-        }
-    }
-
-    private fun rangeData() = WidgetArt.RangeData(
-        range = WidgetArt.Range.Month,
-        monthTitle = "2026年11月",
-        monthCells = monthCells(),
-        columns = null,
-        // v50.7（用户 2026-11-05「取消场数统计」）：底部汇总行撤除——预览与在途方向一致
-        footer = ""
     )
 
     private fun clockData() = ClockData(
@@ -223,12 +164,6 @@ class WidgetPreviewShotTest {
             save("clock_stacked$suffix", ClockArt.render(
                 c, sizes.getValue("clock_stacked"), p.clockPaintColors, 400, "default", 1.0f,
                 clockData(), ClockArt.Style.Stacked
-            ))
-            save("today$suffix", WidgetArt.renderToday(
-                c, sizes.getValue("today"), colors, 400, "default", 1.0f, todayData()
-            ))
-            save("range$suffix", WidgetArt.renderRange(
-                c, sizes.getValue("range"), colors, 400, "default", 1.0f, rangeData()
             ))
             save("todaystats$suffix", io.github.m0use001.planability.widget.TodayStatsArt.render(
                 c, sizes.getValue("todaystats"), colors, 400, "default", 1.0f, statsData()

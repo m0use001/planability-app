@@ -99,10 +99,19 @@ import kotlinx.coroutines.launch
  * 候选范围：开了监督的待办 + 有过数据记录的待办；一条记录都没有且没开监督的
  * 待办不进面板（没有任何可看的东西，进来看空）。
  */
-private suspend fun loadCheckinItem(todo: Todo, seriesBy: Map<Long, CheckinSeries>): CheckinBoardItem {
+private suspend fun loadCheckinItem(
+    todo: Todo,
+    seriesBy: Map<Long, CheckinSeries>,
+    /** v60：非空 = 同习惯多段合并（账本/记录跨段聚合，连击/完成率不再断段） */
+    habitKey: String = "",
+    segments: Int = 1
+): CheckinBoardItem {
     val supervision = todo.supervisionEnabled
-    val records = Graph.plan.checkinsOf(todo.id)
-    var ledger = Graph.plan.checkinLedger(todo)
+    val records = if (habitKey.isNotBlank())
+        Graph.plan.todosOfHabit(habitKey).flatMap { Graph.plan.checkinsOf(it.id) }.sortedByDescending { it.at }
+    else Graph.plan.checkinsOf(todo.id)
+    var ledger = if (habitKey.isNotBlank()) Graph.plan.checkinLedgerForHabit(habitKey)
+    else Graph.plan.checkinLedger(todo)
     if (ledger.isEmpty() && !supervision && records.isNotEmpty()) {
         // 纯数据记录：由记录直接合成账本（有记录=完成，迟交按提交时刻算）
         ledger = records.map { r ->
@@ -149,7 +158,8 @@ private suspend fun loadCheckinItem(todo: Todo, seriesBy: Map<Long, CheckinSerie
         checkedToday = checkedToday, streak = streak, best = best,
         rate = CheckinLedger.rate(ledger),
         missed = CheckinLedger.missedCount(ledger),
-        late = CheckinLedger.lateCount(ledger)
+        late = CheckinLedger.lateCount(ledger),
+        habitSegments = segments
     )
 }
 
@@ -172,7 +182,9 @@ internal data class CheckinBoardItem(
     val best: Int,
     val rate: Int,
     val missed: Int,
-    val late: Int
+    val late: Int,
+    /** v60（计划整合 P2）：同习惯的段数（>1 = 跨段合并，统计已聚合） */
+    val habitSegments: Int = 1
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -187,9 +199,11 @@ fun CheckinBoardScreen(initialTodoId: Long? = null, onDone: () -> Unit, deferBac
     var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(version) {
-        val cands = loadBoardCandidates()
+        // v60（计划整合 P2）：按习惯身份折叠——同 habitKey 的多段合并成一行，
+        // 连击/完成率跨段聚合（不再因重建/复制断成几段）。无身份的旧待办各自独立。
+        val groups = Graph.plan.habitGroups()
         val seriesBy = Graph.plan.checkinSeries().associateBy { it.todoId }
-        items = cands.map { loadCheckinItem(it, seriesBy) }
+        items = groups.map { g -> loadCheckinItem(g.activeTodo, seriesBy, g.habitKey, g.todos.size) }
     }
 
     // 今日/某天的录入弹层（面板与详情共用）
@@ -415,6 +429,15 @@ private fun BoardRow(item: CheckinBoardItem, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                // v60（计划整合 P2）：跨段合并时标段数，让用户知道这是聚合视图
+                if (item.habitSegments > 1) {
+                    Text(
+                        "${item.habitSegments} 段",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
                 Text(
                     if (item.supervision) "连续 ${item.streak} 天"
                     else "${item.records.size} 条记录",
