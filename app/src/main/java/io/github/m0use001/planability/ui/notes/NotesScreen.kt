@@ -4341,6 +4341,10 @@ private fun MdTable(header: List<String>, rows: List<List<String>>) {
             Column(
                 Modifier
                     .width(totalDpFit)
+                    // 2026-12-05 用户「ε 被压住」：hScrollHint 指示条画在视口底（盖在内容上），
+                    // 表格最后一行原来正好被它压住。底部留出指示条净空（padding 在 clip 之前
+                    // = 透明条，不会让卡片底色多出一截）。
+                    .padding(bottom = 12.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(surface)
             ) {
@@ -4362,24 +4366,15 @@ private fun MdTable(header: List<String>, rows: List<List<String>>) {
                 // 只省 7%）。改：分隔线 drawBehind modifier 化（不占组合节点）、格文字直接
                 // 挂 weight/width modifier（砍掉每格一层 Box），>12 行的表格再加行虚拟化
                 // 卡片（表头常驻，行进内部 LazyColumn 只组合可见行）。
-                if (rows.size > 12) {
-                    androidx.compose.foundation.lazy.LazyColumn(Modifier.height(420.dp)) {
-                        itemsIndexed(rows) { _, r ->
-                            tableRow(
-                                r, width, rowWidth = totalDpFit,
-                                colDp = { colDpFit[it] }, lineColor = lineColor,
-                                hintPx = cellHint,
-                            )
-                        }
-                    }
-                } else {
-                    rows.forEach { r ->
-                        tableRow(
-                                r, width, rowWidth = totalDpFit,
-                                colDp = { colDpFit[it] }, lineColor = lineColor,
-                                hintPx = cellHint,
-                            )
-                    }
+                // 2026-12-05 用户「不要出现需要上下滑动的组件，再高也要完整显示」：
+                // >12 行的 LazyColumn(420dp) 内滚动虚拟化撤掉，行数再大也全部直渲
+                // （表格在消息 LazyColumn 里本来就是单个 item，整表完整显示不产生嵌套滚动）。
+                rows.forEach { r ->
+                    tableRow(
+                        r, width, rowWidth = totalDpFit,
+                        colDp = { colDpFit[it] }, lineColor = lineColor,
+                        hintPx = cellHint,
+                    )
                 }
             }
         }
@@ -4406,22 +4401,13 @@ private fun MdTable(header: List<String>, rows: List<List<String>>) {
                     )
                 }
             }
-            if (rows.size > 12) {
-                androidx.compose.foundation.lazy.LazyColumn(Modifier.height(420.dp)) {
-                    itemsIndexed(rows) { _, r ->
-                        tableRowWeighted(
-                            r, width, weights = { weights[it] }, lineColor = lineColor,
-                            hintPx = cellHint,
-                        )
-                    }
-                }
-            } else {
-                rows.forEach { r ->
-                    tableRowWeighted(
-                            r, width, weights = { weights[it] }, lineColor = lineColor,
-                            hintPx = cellHint,
-                        )
-                }
+            // 2026-12-05 用户「不要出现需要上下滑动的组件，再高也要完整显示」：
+            // 与横滑分支同改——行数再大也全部直渲，不再有 420dp 内滚 LazyColumn。
+            rows.forEach { r ->
+                tableRowWeighted(
+                    r, width, weights = { weights[it] }, lineColor = lineColor,
+                    hintPx = cellHint,
+                )
             }
         }
     }

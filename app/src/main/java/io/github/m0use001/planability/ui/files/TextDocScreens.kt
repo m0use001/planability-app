@@ -188,10 +188,13 @@ fun HtmlDocScreen(file: File, onClose: () -> Unit, embedded: Boolean = false) {
                             settings.allowContentAccess = false
                             webViewClient = object : android.webkit.WebViewClient() {
                                 override fun onPageFinished(view: android.webkit.WebView, url: String) {
-                                    // 给悬浮的标题栏让出高度，否则页面大标题被压在下面
-                                    view.evaluateJavascript(
-                                        "document.body&&(document.body.style.paddingTop='76px');", null
-                                    )
+                                    // 给悬浮的标题栏让出高度，否则页面大标题被压在下面。
+                                    // SVG 走下面的响应式包裹（body 已在 CSS 里留了 padding），不必再补。
+                                    if (!isSvg) {
+                                        view.evaluateJavascript(
+                                            "document.body&&(document.body.style.paddingTop='76px');", null
+                                        )
+                                    }
                                 }
 
                                 // 站外跳转不让本 WebView 接管：点链接交给系统浏览器
@@ -209,7 +212,21 @@ fun HtmlDocScreen(file: File, onClose: () -> Unit, embedded: Boolean = false) {
                                     return true
                                 }
                             }
-                            loadUrl("file://" + file.absolutePath)
+                            if (isSvg) {
+                                // 2026-12-03 用户「矢量图显示太糟糕了」：直接把 .svg 文件塞进 WebView，
+                                // 会按 SVG 的固有像素尺寸（如 720×230）原样渲染——在更大屏幕上缩在左上角、
+                                // 右边/下面一大片空白，既不放大也不居中。这里把它包进一个响应式 HTML：
+                                // svg 宽度铺满视口（矢量放大无损、字更清楚），顶部留出悬浮标题栏的高度。
+                                val raw = runCatching { file.readText() }.getOrDefault("")
+                                val wrapped = "<!DOCTYPE html><html><head>" +
+                                    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+                                    "<style>html,body{margin:0}body{background:#fff;padding:84px 12px 24px;box-sizing:border-box}" +
+                                    "svg{display:block;width:100%;height:auto;margin:0 auto}</style></head><body>$raw</body></html>"
+                                val base = "file://" + (file.parentFile?.absolutePath ?: "") + "/"
+                                loadDataWithBaseURL(base, wrapped, "text/html", "utf-8", null)
+                            } else {
+                                loadUrl("file://" + file.absolutePath)
+                            }
                         }
                     },
                     onRelease = { it.destroy() }

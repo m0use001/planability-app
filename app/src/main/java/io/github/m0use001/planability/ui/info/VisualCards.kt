@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -194,12 +195,36 @@ private fun BitmapImage(file: File, onOpen: () -> Unit) {
 
 // ---------- SVG 卡（```svg 原文） ----------
 
+/**
+ * 从 SVG 源码取**固有宽高比**（优先 viewBox 的 w/h，退而求其次用 width/height 属性），
+ * 用于让预览卡的高度贴着图走。2026-12-03 用户「矢量图显示太糟糕了」：原来固定 240dp 高
+ * 的框塞一张 720×230 的宽图，图上边一小条、下边一大片空白。取不到就按 16:9 兜底，并
+ * 把比例收敛到 [0.4, 4]，避免病态比例把卡片拉成奇怪形状。纯函数，单测见 VisualCardParseTest。
+ */
+internal fun svgAspectRatio(svg: String): Float {
+    // 只在 <svg ...> 开标签里找尺寸，避免误取子元素上的 stroke-width 之类
+    val tag = Regex("""<svg\b[^>]*>""", RegexOption.IGNORE_CASE).find(svg)?.value ?: svg.take(400)
+    // viewBox="minX minY w h"（最可靠，SVG 一般都有）
+    val vb = Regex("""viewBox\s*=\s*["']\s*[-+0-9.eE]+\s+[-+0-9.eE]+\s+([-+0-9.eE]+)[\s,]+([-+0-9.eE]+)""")
+        .find(tag)
+    var w = vb?.groupValues?.getOrNull(1)?.toFloatOrNull()
+    var h = vb?.groupValues?.getOrNull(2)?.toFloatOrNull()
+    if (w == null || h == null || w <= 0f || h <= 0f) {
+        w = Regex("""\bwidth\s*=\s*["']\s*([0-9.]+)""").find(tag)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+        h = Regex("""\bheight\s*=\s*["']\s*([0-9.]+)""").find(tag)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+    }
+    val ratio = if (w != null && h != null && h > 0f) w / h else 16f / 9f
+    return ratio.coerceIn(0.4f, 4f)
+}
+
 @Composable
 private fun SvgCard(body: String, sessionId: Long, onOpenFile: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val ratio = remember(body) { svgAspectRatio(body) }
     CompCard(icon = Icons.Rounded.Image, label = "矢量图", status = null, onCopyAll = null) {
-        StaticSvg(body, Modifier.fillMaxWidth().height(240.dp))
+        // 按图本身比例定高（不再固定 240dp），宽图不会被压成一小条 + 留白
+        StaticSvg(body, Modifier.fillMaxWidth().aspectRatio(ratio))
         Spacer(Modifier.height(4.dp))
         Row {
             Spacer(Modifier.weight(1f))
@@ -215,8 +240,9 @@ private fun SvgCard(body: String, sessionId: Long, onOpenFile: (String) -> Unit)
 @Composable
 private fun SvgFilePreview(file: File, onOpen: () -> Unit) {
     val body = remember(file) { runCatching { file.readText() }.getOrDefault("") }
+    val ratio = remember(body) { svgAspectRatio(body) }
     Column {
-        StaticSvg(body, Modifier.fillMaxWidth().height(240.dp))
+        StaticSvg(body, Modifier.fillMaxWidth().aspectRatio(ratio))
         Row {
             Spacer(Modifier.weight(1f))
             TextButton(onClick = onOpen) { Text("全屏查看", style = MaterialTheme.typography.labelMedium) }
@@ -229,8 +255,10 @@ private fun SvgFilePreview(file: File, onOpen: () -> Unit) {
 @Composable
 private fun StaticSvg(svg: String, modifier: Modifier) {
     val html = remember(svg) {
+        // width:100% + height:auto：外层 aspectRatio 已按图比例定好盒子，这样图正好铺满、
+        // 有 viewBox 时按 preserveAspectRatio(默认 xMidYMid meet) 居中不变形。
         "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-            "<style>body{margin:0;background:transparent}svg{max-width:100%;height:auto}</style></head><body>$svg</body></html>"
+            "<style>body{margin:0;background:transparent}svg{display:block;width:100%;height:auto}</style></head><body>$svg</body></html>"
     }
     AndroidView(
         modifier = modifier.clip(RoundedCornerShape(10.dp)),

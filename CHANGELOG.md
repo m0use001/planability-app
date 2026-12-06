@@ -3,6 +3,30 @@
 Before 1.0.0 the project had no version tags; internal iterations advanced
 through working versions v1–v77. Semantic versioning starts at 1.0.0.
 
+## [1.3.0] — 2026-12-06
+
+### AI chat and Markdown
+- Fixed structural LaTeX containing CJK text: Chinese annotations stay inside the
+  formula instead of being displaced onto separate labels or causing stray line
+  breaks. Added focused regression coverage for CJK subscripts and annotations.
+- Unclosed SVG/HTML code fences now fail closed into their respective visual
+  cards instead of swallowing the rest of the message as source code.
+- Markdown tables, expanded reasoning, process chains and tool results render
+  in full without fixed-height inner scrolling or output truncation. Horizontal
+  table scrolling keeps clearance above its indicator.
+- SVG previews adapt to their available size; duplicate untimed todo entries on
+  the home screen are consolidated.
+
+### Streaming scroll stability
+- Fixed auto-follow twitching during long streaming responses. Following now
+  clamps only the remaining pixels instead of top-aligning the last item and
+  jumping back; final settling uses the same path.
+- Replaced `scrollBy(Float.MAX_VALUE)` with a bounded clamp constant. The old
+  value saturated to `Int.MAX_VALUE`, overflowed offset arithmetic and could
+  reset the list anchor to the top.
+- Added recovery when the list anchor is unexpectedly reset during streaming,
+  plus per-frame scroll diagnostics for verifying regressions on-device.
+
 ## [1.2.0] — 2026-12-03
 
 ### Repeated todos — per-day instance model (root fix)

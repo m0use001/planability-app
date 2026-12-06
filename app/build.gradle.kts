@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.m0use001.planability"
         minSdk = 36
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         ndk {
             // 本应用只跑在真机 arm64：砍掉 x86/x86_64/armeabi-v7a 的 mlkit、vosk 死重（约 58MB）

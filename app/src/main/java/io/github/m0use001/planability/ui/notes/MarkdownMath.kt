@@ -176,12 +176,16 @@ private val gatheredCache = LruCache<String, String>(128)
 
 fun splitMathSegments(text: String): List<MathSeg> {
     mathSegCache.get(text)?.let { return it }
-    val parsed = splitMathSegmentsUncached(text)
+    val parsed = splitMathSegmentsUncached(text, LatexRender.cjkFontRegistered)
     mathSegCache.put(text, parsed)
     return parsed
 }
 
-private fun splitMathSegmentsUncached(text: String): List<MathSeg> {
+/** 仅供单测：显式指定「CJK 字体是否在位」，绕过进程级常量与缓存（2026-12-03）。 */
+internal fun splitMathSegmentsForTest(text: String, cjkRenderable: Boolean): List<MathSeg> =
+    splitMathSegmentsUncached(text, cjkRenderable)
+
+private fun splitMathSegmentsUncached(text: String, cjkRenderable: Boolean): List<MathSeg> {
     val normalized = normalizeTexDelimiters(text)
     val segs = mutableListOf<MathSeg>()
     val buf = StringBuilder()
@@ -313,11 +317,28 @@ private fun splitMathSegmentsUncached(text: String): List<MathSeg> {
                                                 segs += MathSeg.Txt(b)
                                             }
                                         }
+                                    } else if (cjkRenderable) {
+                                        // 2026-12-03 用户「又是汉字被挤出，还有异常换行」（消息 8231，
+                                        // ◆「辅助学习微积分」）。两条都是**单条公式 + 结构内
+                                        // \text{CJK}**（A：`\sum_{I_j\text{ 这些段}}` 下标里的中文；
+                                        // B：`\sum_{\text{剩余部分}}…(\text{剩余部分总长})` 下标+括号里的中文），
+                                        // 没有顶层连接词（splitDisplayProse/Sentence 都返回 null）。
+                                        // 旧路径：A 剥成公式下方一行标签「这些段」（被挤出）；B 因剥完留下空下标
+                                        // `\sum_{\,}` 触发 hasStrippedAnnotationScript → splitDisplayCjkInline
+                                        // 拆成 [Σ][剩余部分][ω…≤η·(][剩余部分总长][)≤…] 五段行内流式，按宽度换行把
+                                        // `)` 挤到下一行（异常换行）。
+                                        // 正解：v77 已注册 CJK 外部字体（LatexRender.cjkFontRegistered），
+                                        // 结构内中文能随公式一起渲染 → 整块当一条公式渲，CJK 留在原位；超宽交给
+                                        // LatexBlock 的 gatherIfNeeded 按顶层关系符拆行（会尊重括号组，不会把 `)` 单甩）。
+                                        // 只对「拆不动的单条公式」生效：说明行已被 splitProseAndMath 拆走、顶层
+                                        // 连接词已被 splitDisplayProse/Sentence 处理，故此处 body 必是公式本体。
+                                        segs += MathSeg.Math(normalizeLatex(body, true), true)
                                     } else {
                                         // 2026-11-17 用户（图 1，第三次报「中文被挤出」）：
                                         // `$$\boxed{\det A=…a_{kk}^{(\text{主元})}}$$` 剥完公式里
                                         // 留一对空括号、中文孤零零挂到公式下方。用户拍板
                                         // 「中文回到公式行内」→ 这块改走行内混排（中文与公式同段）。
+                                        // 2026-12-03：CJK 字体未注册（JVM 单测/极端情况）时保留此旧路径。
                                         val (clean, labels) = stripCjkLabels(body)
                                         val inlinePieces =
                                             if (hasStrippedAnnotationScript(clean)) splitDisplayCjkInline(body)

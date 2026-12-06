@@ -2177,7 +2177,15 @@ private fun MessageList(
             // 定位（实测 870+ 条目一帧全组合 → Input dispatch timeout 5s → 系统杀进程）。
             // 正解是**按索引**跳：`scrollToItem(末项)` 直接定位，绝不逐项测量中间内容；
             // 再把末项自身的残余高度滚掉（此时末项已组合，成本 = 一条）。
-            listState.settleToLatest()
+            // 2026-12-06 同「抽搐」根修：末项已在视口内时（绝大多数收尾场景），
+            // scrollToItem 的顶对齐跳变没必要——直接钳残余像素，一步到底不跳。
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index == info.totalItemsCount - 1
+            if (lastVisible) {
+                runCatching { listState.scrollBy(CLAMP_PX) }
+            } else {
+                listState.settleToLatest()
+            }
         } finally {
             io.github.m0use001.planability.core.ProgrammaticScroll.end()
         }
@@ -2262,16 +2270,35 @@ private fun MessageList(
     // 偶发拿不到数据（用户实测浮层不出现），机制太重且难以取证，故换掉。
     var lastTrace by remember { mutableStateOf<io.github.m0use001.planability.core.ScrollTrace.Result?>(null) }
     val traceCtx = androidx.compose.ui.platform.LocalContext.current
+    // 2026-12-06 程序轮追踪修：LaunchedEffect(listState) 的闭包会捕获首个组合的旧 `state`，
+    // 直接读 state.streaming 永远是 false（用户实测「发了一条消息追踪器一直不出现」）。
+    // 上面已有的 `streamingNow by rememberUpdatedState(state.streaming)` 正是 Snapshot
+    // 桥——snapshotFlow 里读它（委托读 State.value）即可感知流式翻转，这里直接复用。
     LaunchedEffect(listState) {
         val trace = io.github.m0use001.planability.core.ScrollTrace
         if (!trace.enabled) return@LaunchedEffect
         var wasScrolling = false
-        snapshotFlow { listState.isScrollInProgress to listState.layoutInfo }
-            .collect { (scrolling, info) ->
-                if (scrolling) {
+        // 2026-12-06 用户「现在要测的是程序滚动，不是人滚动」+ 首轮实测「3 秒流式只采到
+        // n=4」：流式跟随的钳底是每 chunk 一两帧的瞬时滚动，snapshotFlow(layoutInfo) 只在
+        // 布局变化时发 —— 抽搐的高频抖动（先顶对齐再钳回，两帧内完成）全被漏掉。
+        // 改为**逐帧采样**（60Hz withFrameNanos）：滚动/程序跟随期间每帧一条，
+        // 采样成本 ≤ 一次布局快照读取，debug 专属。
+        while (true) {
+                // 空闲降频：既不滚动也不跟随流式时 50ms 轮询一次即可（别让 debug 包 60Hz 空转）。
+                if (!listState.isScrollInProgress && !(streamingNow && autoFollow) && !wasScrolling) {
+                    kotlinx.coroutines.delay(50)
+                    continue
+                }
+                androidx.compose.runtime.withFrameNanos { }
+                val info = listState.layoutInfo
+                val active = listState.isScrollInProgress || (streamingNow && autoFollow)
+                if (active) {
                     if (!wasScrolling) {
                         wasScrolling = true
                         trace.beginScroll()
+                        if (io.github.m0use001.planability.BuildConfig.DEBUG) android.util.Log.d(
+                            "ChatTrace", "round begin scrolling=${listState.isScrollInProgress} streaming=$streamingNow autoFollow=$autoFollow items=${info.totalItemsCount}"
+                        )
                     }
                     val vpStart = info.viewportStartOffset
                     val vpEnd = info.viewportEndOffset
@@ -2302,6 +2329,9 @@ private fun MessageList(
                 } else if (wasScrolling) {
                     wasScrolling = false
                     val r = trace.endScroll()
+                    if (io.github.m0use001.planability.BuildConfig.DEBUG) android.util.Log.d(
+                        "ChatTrace", "round end n=${r?.frames ?: -1} scrolling=${listState.isScrollInProgress} streaming=$streamingNow autoFollow=$autoFollow items=${listState.layoutInfo.totalItemsCount}"
+                    )
                     if (r != null) {
                         // 2026-11-21：浮层**延后 140ms 挂载**——它自己也是 Surface+Canvas，
                         // 若和「停手那一帧」同帧组合，会让调试版多出一次几十毫秒的抽动，
@@ -2429,9 +2459,33 @@ private fun MessageList(
             // 需要知道这次滚动不是用户干的，否则跟随会被误关（11-20 的老 bug）。
             io.github.m0use001.planability.core.ProgrammaticScroll.begin()
             try {
-                // 2026-11-23 v78：按索引跳到末项（见 settleToLatest 注释），
-                // 不再用 scrollBy(千万 px)——超大会话会逐项组合中间条目导致 ANR。
-                listState.settleToLatest(steps = 1)
+                // 2026-12-06 抽搐实锤（跟踪器：n=129·4853ms·逆向 7 帧·最大逆拽 4819px·
+                // 突跳 4819px(0→4819)/882ms [手0 程1 底0]，卡点条目 #0）：跟随路径的
+                // **cleanFollow 抢救分支**调 settleToLatest → scrollToItem(末项) 把 4.8kpx
+                // 高的长消息**顶对齐**——视口瞬间退回整条消息高度，下一帧再钳回底，
+                // 一次 4819px 的抽搐。跟随路径一律只钳残余像素：末项已被内容顶出视口时，
+                // scrollBy(MAX) 跨过的区间是**同一条长消息内部**（该 item 已组合过），
+                // 不存在 v78「从顶部发千万 px 逐项组合」的 ANR 形态。
+                //
+                // 2026-12-06 第二段实锤（追踪器：n=369·7346ms，fi=208→**fi=0**，
+                // 最差帧 1971ms = 组合 278ms + 测量 686ms×212 条）：跟随中列表某一帧
+                // 锚点被重置到顶部（fi=0=卡点条目 #0，瞬时清空/换锚所致），此时
+                // scrollBy(MAX) 要从顶部跨过**全表 212 条**才能到底——一帧组合+测量
+                // 近 1 秒 = 冻结后猛跳。修：检测到锚点丢失在顶部（跟随中 fi 突然归 0）
+                // 就用 settleToLatest 的**索引定位**恢复（scrollToItem 只组合末项一条），
+                // 不做全表穿越；空表时不钳（totalItemsCount<=0 直接跳过）。
+                val infoNow = listState.layoutInfo
+                val anchorLost = infoNow.totalItemsCount > 1 &&
+                    infoNow.visibleItemsInfo.firstOrNull()?.index == 0 &&
+                    infoNow.visibleItemsInfo.lastOrNull()?.index != infoNow.totalItemsCount - 1
+                if (infoNow.totalItemsCount <= 0) {
+                    // 瞬时空表：什么也不做（等下一帧数据回来再钳）。
+                } else if (anchorLost) {
+                    // 锚点被重置到顶部：索引定位直达末项，避免从上到下逐项组合全表。
+                    listState.settleToLatest(steps = 1)
+                } else {
+                    runCatching { listState.scrollBy(CLAMP_PX) }
+                }
             } finally {
                 io.github.m0use001.planability.core.ProgrammaticScroll.end()
             }
@@ -2649,7 +2703,15 @@ private fun MessageList(
                         }
                     }
                 }
-                ScrollTraceOverlay(r, stallSnippet, Modifier.align(Alignment.BottomStart))
+                // 2026-12-06 用户「追踪器不能挡我触屏输入」：点浮层即消失；手指一上列表
+                // （拖拽）也自动摘掉，调试面板绝不挡操作。
+                ScrollTraceOverlay(
+                    r, stallSnippet, Modifier.align(Alignment.BottomStart),
+                    onDismiss = { lastTrace = null },
+                )
+                LaunchedEffect(listDragged) {
+                    if (listDragged) lastTrace = null
+                }
             }
         }
         // 2026-11-08 用户「『最新』按钮显示延迟」：原来跟着 autoFollow 走，而 autoFollow
@@ -3335,8 +3397,9 @@ private fun ProcessChainBlock(
             )
             AnimatedVisibility(openStep == thinkingIndex, enter = Motion.expandIn, exit = Motion.collapseOut) {
                 ChainDetail {
+                    // 2026-12-05 用户「再高也要完整显示」：过程链里展开的思考不再 take(2000) 截断。
                     Text(
-                        reasoning.take(2000),
+                        reasoning,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -3409,10 +3472,11 @@ private fun ProcessChainBlock(
                             ) {
                                 // 2026-11-14 同 ToolResultRow：回执正文走 MarkdownView，
                                 // 别再让 `**粗体**`/`$公式$`/表格原样裸显示。
+                                // 2026-12-05 用户「再高也要完整显示」：回执正文不再 take(2000) 截断。
                                 MarkdownView(
                                     result.content
                                         .removePrefix("[OK] ").removePrefix("[FAIL] ")
-                                        .removePrefix("[DENIED] ").take(2000)
+                                        .removePrefix("[DENIED] ")
                                 )
                             }
                         }
@@ -4174,21 +4238,15 @@ private fun ReasoningBlock(msg: ChatMessage) {
             onClick = { haptics.perform(HapticEngine.Kind.Tap); expanded = !expanded }
         )
         AnimatedVisibility(expanded, enter = Motion.expandIn, exit = Motion.collapseOut) {
-            // v12：标题固定在上方，内容限高内部滚动——下滑到顶不把标题推走，随时点行收起
+            // 2026-12-05 用户「不要出现需要上下滑动的组件，再高也要完整显示」（同表格口径）：
+            // 展开的思考正文不再限高 420dp 内滚——展开即完整；流式收起态的 84dp 预览保留
+            // （那是 preview 不是展开，随流式自动滚到底）。
             ChainDetail {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                ) {
-                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                        Text(
-                            msg.reasoning,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+                Text(
+                    msg.reasoning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
         AnimatedVisibility(streaming && !expanded, enter = Motion.expandIn, exit = Motion.collapseOut) {
@@ -5814,6 +5872,7 @@ private fun ScrollTraceOverlay(
     r: io.github.m0use001.planability.core.ScrollTrace.Result,
     stallSnippet: String?,
     modifier: Modifier = Modifier,
+    onDismiss: () -> Unit = {},
 ) {
     val pos = r.pos
     val minP = pos.minOrNull() ?: 0f
@@ -5822,7 +5881,11 @@ private fun ScrollTraceOverlay(
     val ok = r.flips == 0 && r.backPx <= 2 &&
         (r.jumpDtMs <= 0 || r.jumpPx.toFloat() / r.jumpDtMs <= 60f)  // ≤60px/ms ≈ 6万px/s 视作正常
     Surface(
-        modifier = modifier.width(310.dp).padding(10.dp),
+        // 2026-12-06 用户「追踪器不能挡我触屏输入」：点一下就消失（读数文件里也有）。
+        modifier = modifier
+            .width(310.dp)
+            .padding(10.dp)
+            .pointerInput(r) { detectTapGestures(onTap = { onDismiss() }) },
         shape = RoundedCornerShape(10.dp),
         color = Color.Black.copy(alpha = 0.78f),
     ) {
@@ -5987,6 +6050,16 @@ private class MessageListBuild(
 )
 
 /**
+ * 2026-12-06 抽搐终局根因（追踪器实锤 fi 206→0→207→0 来回摆）：
+ * `scrollBy(Float.MAX_VALUE)` 的 `Float.toInt()` 饱和成 **Int.MAX_VALUE**，
+ * `当前滚动偏移 + Int.MAX` 在 Int 上**溢出为负** → LazyList 把位置钳到 0（会话顶部）；
+ * 从顶部再 scrollBy(MAX) 不溢出 → 又冲到末尾。来回即抽搐本体。
+ * 用 10 亿 px（≈ Int.MAX 的一半；任何现实会话的总偏移远小于它，加法不可能溢出）
+ * 代替 MAX_VALUE：同样「一次钳到底」，但不会绕回顶部。
+ */
+private const val CLAMP_PX = 1_000_000_000f
+
+/**
  * 「到会话末尾」的唯一执行原语（2026-11-23 v78）。
  *
  * 为什么不用 `scrollBy(巨大值)`：正序 LazyColumn 向后滚动时，若目标超出当前已测量范围，
@@ -6002,18 +6075,18 @@ private suspend fun androidx.compose.foundation.lazy.LazyListState.settleToLates
         androidx.compose.runtime.withFrameNanos { }
         val total = layoutInfo.totalItemsCount
         if (total <= 0) return@repeat
+        // 先按索引跳到末项——把视口带到列表尾部，避免从顶部发超大 delta（v78 的 ANR 顾虑
+        // 仅在「从远处 scrollBy 千万 px」时成立；这里先 scrollToItem 到末项再钳就没事）。
         runCatching { scrollToItem(total - 1) }
         androidx.compose.runtime.withFrameNanos { }
-        val last = layoutInfo.visibleItemsInfo.lastOrNull { it.index == total - 1 }
-            ?: layoutInfo.visibleItemsInfo.lastOrNull()
-        if (last != null) {
-            // 2026-11-24 修复「贴底后末条顶到视口顶、下面一片空白」（跟随断流的另一半）：
-            // scrollToItem(末项) 把末项**顶对齐**；末项比视口矮时（流式开头/活行）残余为负，
-            // 旧代码 residual>0 才滚 → 末条停在视口顶、下方空白、canScrollForward 翻 false
-            // 还被当成「已贴平」。负残余同样要滚：往回滚把上一屏条目带回来、末条落回视口底。
-            val residual = (last.offset + last.size - layoutInfo.viewportEndOffset).toFloat()
-            if (residual != 0f) runCatching { scrollBy(residual) }
-        }
+        // v79（2026-11-29）修「流式滚一点就停、够不到底」：v78 这里曾用 residual 数学
+        // （按滚动前布局算 last.offset+size-viewportEnd 再 scrollBy(residual)），但流式活行
+        // 一帧长一截会让 residual 算短、一次落不到底；而上游 collect 的 snapshotFlow 只在
+        // Input 布尔变化时重发——短滚后 canScrollForward 仍 true、lastVisibleIsLast 仍 true
+        // → Input 不变 → 不再重发 → 卡在「差一截」。改回 11-20 的幂等钳底原语：末项已进
+        // 视口（maxScrollOffset 已知），scrollBy(MAX) 只滚残余像素、钳到真底，一次收敛。
+        // 负残余（末条比视口矮、下方空白）同样被钳到 maxScrollOffset 修掉，不再需要特判。
+        runCatching { scrollBy(CLAMP_PX) }
     }
 }
 

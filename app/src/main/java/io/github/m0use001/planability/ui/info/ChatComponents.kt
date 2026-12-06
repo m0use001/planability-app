@@ -250,14 +250,33 @@ object ChatComp {
                         if (looseJsonObject(cand) != null) { jsonOk = true; break }
                     }
                 }
-                // 原文型组件：读到闭合围栏即成卡；没有 JSON 止损（正文不是 JSON），
-                // 未闭合时整段回落为文本（流式期间按普通代码块显示）。
+                // 原文型组件：读到闭合围栏即成卡；没有 JSON 止损（正文不是 JSON）。
                 if (fenceName in RAW_TYPES) {
                     if (closed) {
                         flush()
                         out += ChatSegment.RawCard(fenceName, body.toString().trimEnd('\n'))
                     } else {
-                        buf.append(trimmed).append('\n').append(body)
+                        // 2026-11-29（用户「svg 渲染失败」）：模型常漏写原文围栏的收尾 ```，
+                        // 但 <svg>…</svg>（或 html 文档）本身已经写完、后面可能还跟着正文。
+                        // 旧逻辑把「从 ```svg 到文末」整段回落为文本 → MarkdownView 把未闭合
+                        // ```svg 渲染成一大片代码块，连后面的正文都被吞进去当代码（真机 id=8231：
+                        // 整条 216 行里只有开头一个 ```svg，</svg> 后还有一段中文全被吞）。
+                        // 兜底：按文档结束标签切出真实卡片正文，其余文字回归 Markdown。
+                        val bodyStr = body.toString()
+                        val endTag = if (fenceName == "svg") "</svg>" else "</html>"
+                        val p = bodyStr.indexOf(endTag, 0, ignoreCase = true)
+                        if (p >= 0) {
+                            val cut = p + endTag.length
+                            flush()
+                            out += ChatSegment.RawCard(
+                                fenceName, bodyStr.substring(0, cut).trimEnd('\n')
+                            )
+                            val rest = bodyStr.substring(cut).trimStart('\n')
+                            if (rest.isNotBlank()) buf.append(rest)
+                        } else {
+                            // 连结束标签都没有 = 真·半截（流式未写完）→ 仍回落文本
+                            buf.append(trimmed).append('\n').append(body)
+                        }
                     }
                     continue
                 }

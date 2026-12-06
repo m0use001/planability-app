@@ -724,13 +724,17 @@ fun HomeTodayPane(
 ) {
     val haptics = LocalHaptics.current
     val todos = bundle?.todos.orEmpty()
-    // 未完成在前；有时刻的按时刻排，无时刻的殿后（同 due 再按紧急/重要）
+    // 2026-12-03 用户「未设时间计划重复显示」：无时间的待办统一由下方
+    // 「未设置时间计划：N」胶囊承载（点开二级菜单勾选/调进度），不再混进「待办」清单行——
+    // 否则同一条待办会既以清单行（右侧「未设时间」徽标）出现、又在胶囊里被数一次。
+    // 这里「待办」清单只列**有时间**的待办；无时间的见胶囊。
+    val timedAll = todos.filter { it.due > 0 }
+    // 未完成在前；有时间的按时刻排（同 due 再按紧急/重要）
     val pending = remember(bundle) {
-        todos.filter { !it.done }
+        timedAll.filter { !it.done }
             .sortedWith(
                 compareBy<Todo>(
-                    { if (it.due > 0) 0 else 1 },
-                    { if (it.due > 0) it.due else 0L },
+                    { it.due },
                     { -(it.urgency.coerceAtLeast(-1)) },
                     { -(it.importance.coerceAtLeast(-1)) }
                 )
@@ -818,13 +822,25 @@ fun HomeTodayPane(
         }
 
         // ---- 今日待办（v72：装色调块；空态升级占位块）----
+        // 只看有时间的待办；无时间的统一走下方「未设置时间计划」胶囊（避免重复显示）。
         Spacer(Modifier.height(12.dp))
         io.github.m0use001.planability.ui.common.PaneSectionBlock(
             "待办",
-            titleTrailing = { io.github.m0use001.planability.ui.common.PaneChip("${pending.size}/${todos.size}") }
+            titleTrailing = {
+                if (timedAll.isNotEmpty()) {
+                    io.github.m0use001.planability.ui.common.PaneChip("${pending.size}/${timedAll.size}")
+                }
+            }
         ) {
             if (pending.isEmpty()) {
                 // v72.1：块内空态不再嵌套占位块（同色会隐形）——居中一行图标+文案
+                val emptyMsg = when {
+                    // 只有无时间的待办：本清单（有时间）确实没有，提示别让人误以为数据丢了
+                    timedAll.isEmpty() && hasUntimed -> "这一天没有带时间的待办"
+                    // 有时间的待办全都做完了
+                    timedAll.isNotEmpty() -> "带时间的待办都完成了"
+                    else -> "这一天没有待办"
+                }
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 16.dp),
                     horizontalArrangement = Arrangement.Center,
@@ -836,7 +852,7 @@ fun HomeTodayPane(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "这一天没有待办",
+                        emptyMsg,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

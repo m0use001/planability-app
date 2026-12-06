@@ -64,4 +64,19 @@ class VisualCardParseTest {
         assertEquals("html", raw.type)
         assertEquals("<p>hi</p>", raw.body)
     }
+
+    @Test
+    fun svgAspectRatioFromViewBoxAndSizeAttrs() {
+        // 2026-12-03：预览卡按图固有比例定高，需要从源码正确取宽高比。
+        // 真机那条图正是 720×230（viewBox 同尺寸）。
+        assertEquals(720f / 230f, svgAspectRatio("<svg width=\"720\" height=\"230\" viewBox=\"0 0 720 230\"></svg>"), 0.001f)
+        // 只有 viewBox（无 width/height 属性）也要能取：400×200 = 2
+        assertEquals(2f, svgAspectRatio("<svg viewBox=\"0 0 400 200\"></svg>"), 0.001f)
+        // 没有 viewBox，退回 width/height 属性：800×200 = 4（正好在收敛上界）
+        assertEquals(4f, svgAspectRatio("<svg width=\"800\" height=\"200\"></svg>"), 0.001f)
+        // 取不到任何尺寸 → 16:9 兜底
+        assertEquals(16f / 9f, svgAspectRatio("<svg><rect/></svg>"), 0.001f)
+        // 病态比例要被收敛进 [0.4, 4]，不能把卡片拉成细条
+        assertEquals(4f, svgAspectRatio("<svg viewBox=\"0 0 4000 100\"></svg>"), 0.001f)
+    }
 }

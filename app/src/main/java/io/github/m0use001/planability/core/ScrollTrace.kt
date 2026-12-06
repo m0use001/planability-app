@@ -341,13 +341,14 @@ object ScrollTrace {
     var enabled: Boolean = BuildConfig.DEBUG
 
     /**
-     * 是否显示屏幕浮层（默认关）。
+     * 是否显示屏幕浮层（**2026-12-06 用户要求重新打开**）。
      *
-     * 2026-11-21 实测：停手后 0~100ms 没有长帧，长帧在 t≈168/351ms——正是浮层挂载/绘制
-     * 那两帧（各 ~25ms）。调试面板不该冒充产品缺陷，所以默认不挂；读数照旧写
-     * `files/scrolltrace.txt`（含停手后帧统计）。
+     * 历史：2026-11-21 实测浮层挂载/绘制会引入两帧各 ~25ms 的长帧（t≈168/351ms），
+     * 曾默认关掉免得调试面板冒充产品缺陷。现在用户要排查「流式跟随抽搐」，明确要求
+     * 追踪器浮层回来——**读曲线时把这两个 25ms 挂载帧扣掉**再判，别当移动端卡顿。
+     * 读数同时照旧写 `files/scrolltrace.txt`。
      */
-    var showOverlay: Boolean = false
+    var showOverlay: Boolean = BuildConfig.DEBUG
 
     /** 追踪点：距视口底部向上的比例（0.20 = 从下往上看 20% 处）。 */
     var anchoredFractionFromBottom: Float = 0.20f
