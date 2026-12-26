@@ -81,6 +81,28 @@ class PendingFilterTest {
         assertNull(PendingFilter.firstDateInText("", y))
     }
 
+    /**
+     * 2026-12-07 用户反馈「#1852-#1857 没法确认哪条对应周三」——真机草稿的 timeText 实际形状
+     * 是「日期 + 时段 + 重复尾缀」三段拼接（`12/13 16:00 [重复:每周日]`），
+     * 不是干净的「11月9日 9:00-17:00」。pending_query 的日期标注靠 firstDateInText，
+     * 必须在这种形状上只取首段日期、不被时段 `16:00` 与重复尾缀干扰。
+     *
+     * 数据取自真机 pending_items 1852–1857（2026-12-08 只读快照）。
+     */
+    @Test
+    fun `重复尾缀的真机形状也能解析出正确日期`() {
+        val y = 2026
+        // 日期→星期与重复尾缀一致（12-08=周二 … 12-13=周日）
+        assertEquals(java.time.LocalDate.of(2026, 12, 8), PendingFilter.firstDateInText("12/8 16:10 [重复:每周二]", y))
+        assertEquals(java.time.LocalDate.of(2026, 12, 9), PendingFilter.firstDateInText("12/9 18:00 [重复:每周三]", y))
+        assertEquals(java.time.LocalDate.of(2026, 12, 10), PendingFilter.firstDateInText("12/10 16:10 [重复:每周四]", y))
+        assertEquals(java.time.LocalDate.of(2026, 12, 11), PendingFilter.firstDateInText("12/11 16:10 [重复:每周五]", y))
+        assertEquals(java.time.LocalDate.of(2026, 12, 12), PendingFilter.firstDateInText("12/12 16:00 [重复:每周六]", y))
+        assertEquals(java.time.LocalDate.of(2026, 12, 13), PendingFilter.firstDateInText("12/13 16:00 [重复:每周日]", y))
+        // 时段 16:00 不能被当成日期（首段日期在它前面）
+        assertEquals(java.time.LocalDate.of(2026, 12, 13), PendingFilter.firstDateInText("12/13 16:00 [重复:每周日]", y))
+    }
+
     @Test
     fun `边界日解析`() {
         val today = java.time.LocalDate.of(2026, 11, 22)

@@ -62,4 +62,18 @@ class MemoryScopePureTest {
     fun `常驻索引仍然跨项目可见（用户主动 pin 的工作层）`() {
         assertTrue("inIndex=1 是用户刻意全局可见", recallableInScope(mem(11, inIndex = true), 9L))
     }
+
+    @Test
+    fun `handoff 写入时 inIndex=true_仍不许跨项目可见`() {
+        // 2026-12-24 实锤回归：handoff 写入恒 inIndex=1（MemoryPipeline/Consolidator），
+        // 旧判据 `|| m.inIndex` 把它当"常驻索引"全库放行 → 微积分新会话列出 8 个项目的交接记忆。
+        assertFalse(
+            "别的项目的 handoff（真实形状 inIndex=true）不许可见",
+            recallableInScope(mem(14, inIndex = true, type = "handoff"), 9L)
+        )
+        assertTrue(
+            "本项目自己的 handoff（inIndex=true）要可见",
+            recallableInScope(mem(9, inIndex = true, type = "handoff"), 9L)
+        )
+    }
 }

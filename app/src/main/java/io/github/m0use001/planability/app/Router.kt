@@ -86,13 +86,18 @@ object Router {
         targetTab = "plan"; pendingPlanSubTab = sub
     }
 
-    fun openTodo(tab: String, id: Long) {
-        targetTab = tab; pendingTodoId = id
+    fun openTodo(tab: String, id: Long, presetDate: Long = 0L) {
+        targetTab = tab; pendingTodoId = id; pendingTodoDate = presetDate
     }
 
-    fun openSchedule(tab: String, id: Long) {
-        targetTab = tab; pendingScheduleId = id
+    fun openSchedule(tab: String, id: Long, presetDate: Long = 0L) {
+        targetTab = tab; pendingScheduleId = id; pendingScheduleDate = presetDate
     }
+
+    /** 2026-12-11：搜索折叠行点进来的**目标期日**（epoch millis，0=不指定）。
+     *  重复系列跳编辑器时 preset 到这一期，而不是显示模板锚点（系列最早一期）。 */
+    var pendingTodoDate by mutableStateOf(0L)
+    var pendingScheduleDate by mutableStateOf(0L)
 
     fun openNote(id: Long) {
         targetTab = "notes"; pendingNoteId = id
@@ -121,20 +126,6 @@ object Router {
 
     fun openSession(id: Long) {
         targetTab = "info"; pendingSessionId = id
-    }
-
-    /**
-     * 打开「手机操控区域」页（信息页内；页面本体在设备功能包里，公开版无此页）。
-     *
-     * 为什么要走 Router 而不是各页自己管 state：这个页面目前**只挂在信息页的工作台抽屉**，
-     * 那是 InfoCenterScreen 的局部 state，别的屏碰不到。现在「我的 → 设置」也要能进（phone-b 加的），
-     * 于是需要一个跨屏通道 —— 形状照 [openAutomations]：切到目标 tab + 一个 pending 标志，
-     * 由目标页消费。消费点在 InfoCenterScreen（属 phone-a 线），所以那边要有一行配合。
-     */
-    var pendingPhoneUseRegionOpen by mutableStateOf(false)
-
-    fun openPhoneUseRegion() {
-        targetTab = "info"; pendingPhoneUseRegionOpen = true
     }
 
     /** v19.7：日历按钮移入首页右滑抽屉——切回首页并打开月历视图 */

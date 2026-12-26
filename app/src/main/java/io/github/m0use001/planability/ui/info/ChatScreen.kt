@@ -560,7 +560,13 @@ fun ChatScreen(
     // 2026-11-22 发送接管跟随的信号（sendCard/sendCurrent 各自 ++；MessageList 收到即翻回跟随）
     val chatFollowTick = remember { androidx.compose.runtime.mutableIntStateOf(0) }
     // 内嵌组件动作（问答/日程/清单）→ 以构造消息发送，复用既有确认流
-    val sendCard: (String) -> Unit = { text ->
+    // 2026-12-25 掉帧根修（用户「输出时还是掉帧」）：sendCard/exportCode/openFilePreview
+    // 原来是**裸 val lambda**——ChatScreen 每 55ms 流式 flush 重组一次，lambda 实例就换一次，
+    // MessageBubble 的参数不等 → LazyColumn 里**所有可见气泡连历史的一起**每帧全重走。
+    // 它们捕获的全是 MutableState 委托/rememberCoroutineScope（稳定引用），可以安全 remember；
+    // input 例外（委托随 currentId 重建，见下方 onSuggestion）。
+    val sendCard: (String) -> Unit = remember<(String) -> Unit> {
+        { text ->
         // v19.62：val lambda 上用 return@sendCard 编译器不认（只认函数名标签），改用 if/else
         if (currentId == 0L && chatProjectId <= 0L) {
             showPickProject = true
@@ -578,31 +584,34 @@ fun ChatScreen(
             // MessageList 的跟随 effect（内容增长 → scrollToItem(末尾, MAX)）自然贴底；
             // 这里若再滚一次会与那条 effect 抢，且会把刚关掉的 autoFollow 又翻回来。
         }
+        }
     }
     // 代码块「导出」→ 直接写入 exports/（本地操作，不经 AI）
-    val exportCode: (String, String) -> Unit = { lang, code ->
-        val ext = when (lang.lowercase()) {
-            "kotlin" -> "kt"
-            "python" -> "py"
-            "javascript", "typescript" -> "js"
-            "java" -> "java"
-            "json" -> "json"
-            "xml" -> "xml"
-            "markdown", "md" -> "md"
-            else -> if (lang.isNotBlank() && lang.length <= 4) lang.lowercase() else "txt"
-        }
-        // 与 AI 生成的文件同一规则：写进**当前对话**的目录（见 ExportStore.dirFor）。
-        // 这是普通 lambda 不是 suspend，所以必须 launch——dirFor 要读库才知道对话在哪个项目。
-        scope.launch {
-            runCatching {
-                val dir = io.github.m0use001.planability.ai.office.ExportStore
-                    .dirFor(Graph.appContext, currentId)
-                val f = java.io.File(dir, "chat_" + System.currentTimeMillis() + "." + ext)
-                f.writeText(code)
-                // 不能说"已导出 exports/"：落点已跟着对话走，路径里没有 exports 这一级
-                Toast.makeText(appContext, "已保存：" + f.name, Toast.LENGTH_SHORT).show()
-            }.onFailure {
-                Toast.makeText(appContext, "导出失败：" + it.message, Toast.LENGTH_SHORT).show()
+    val exportCode: (String, String) -> Unit = remember<(String, String) -> Unit> {
+        { lang, code ->
+            val ext = when (lang.lowercase()) {
+                "kotlin" -> "kt"
+                "python" -> "py"
+                "javascript", "typescript" -> "js"
+                "java" -> "java"
+                "json" -> "json"
+                "xml" -> "xml"
+                "markdown", "md" -> "md"
+                else -> if (lang.isNotBlank() && lang.length <= 4) lang.lowercase() else "txt"
+            }
+            // 与 AI 生成的文件同一规则：写进**当前对话**的目录（见 ExportStore.dirFor）。
+            // 这是普通 lambda 不是 suspend，所以必须 launch——dirFor 要读库才知道对话在哪个项目。
+            scope.launch {
+                runCatching {
+                    val dir = io.github.m0use001.planability.ai.office.ExportStore
+                        .dirFor(Graph.appContext, currentId)
+                    val f = java.io.File(dir, "chat_" + System.currentTimeMillis() + "." + ext)
+                    f.writeText(code)
+                    // 不能说"已导出 exports/"：落点已跟着对话走，路径里没有 exports 这一级
+                    Toast.makeText(appContext, "已保存：" + f.name, Toast.LENGTH_SHORT).show()
+                }.onFailure {
+                    Toast.makeText(appContext, "导出失败：" + it.message, Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -611,39 +620,52 @@ fun ChatScreen(
     // exports/ 是虚拟前缀 = 当前对话的文件目录（见 ExportStore.dirFor）。
     // 存**绝对路径**：后续预览不必再拼一次——原来每处都自己拼 filesDir，
     // attachments 拼对了、exports 拼错了，所以点导出的文件永远弹"文件不存在"。
-    val openFilePreview: (String) -> Unit = { p ->
-        scope.launch {
-            val supported = !p.contains("..") &&
-                (p.startsWith("attachments/") || p.startsWith("exports/"))
-            val f = when {
-                p.contains("..") -> null
-                p.startsWith("attachments/") -> java.io.File(Graph.appContext.filesDir, p)
-                // exports/ 是虚拟前缀：可能落在当前会话目录、旧扁平目录或 filesDir，
-                // 由 ExportStore 按"越新越优先"找到真实存在的那一个；
-                // 精确路径找不到时它还会按**同名**在项目文件目录里兜底搜一遍
-                // （AI 常把文件写进「项目文件/分类/」，卡片却写 exports/xxx.md）
-                p.startsWith("exports/") -> io.github.m0use001.planability.ai.office.ExportStore
-                    .resolveExisting(Graph.appContext, currentId, p)
-                else -> null
-            }
-            if (f != null && f.exists() && f.isFile) openFilePath = f.absolutePath
-            else {
-                android.util.Log.w("PlanabilityFile", "打开失败：p=$p session=$currentId")
-                // 2026-11-17 用户「怎么打开不了」：两种失败要分开说，
-                // 不然用户以为是 App 坏了——路径不支持=卡片路径写法不对，
-                // 文件不存在=AI 根本没把这个文件生成出来（改了内容但没落盘）。
-                Toast.makeText(
-                    appContext,
-                    if (supported) "文件不存在：AI 可能只改了内容，没有真的导出这个文件"
-                    else "这个路径打不开（只支持 attachments/ 与 exports/）",
-                    Toast.LENGTH_LONG
-                ).show()
+    val openFilePreview: (String) -> Unit = remember<(String) -> Unit> {
+        { p ->
+            scope.launch {
+                val supported = !p.contains("..") &&
+                    (p.startsWith("attachments/") || p.startsWith("exports/"))
+                val f = when {
+                    p.contains("..") -> null
+                    p.startsWith("attachments/") -> java.io.File(Graph.appContext.filesDir, p)
+                    // exports/ 是虚拟前缀：可能落在当前会话目录、旧扁平目录或 filesDir，
+                    // 由 ExportStore 按"越新越优先"找到真实存在的那一个；
+                    // 精确路径找不到时它还会按**同名**在项目文件目录里兜底搜一遍
+                    // （AI 常把文件写进「项目文件/分类/」，卡片却写 exports/xxx.md）
+                    p.startsWith("exports/") -> io.github.m0use001.planability.ai.office.ExportStore
+                        .resolveExisting(Graph.appContext, currentId, p)
+                    else -> null
+                }
+                if (f != null && f.exists() && f.isFile) openFilePath = f.absolutePath
+                else {
+                    android.util.Log.w("PlanabilityFile", "打开失败：p=$p session=$currentId")
+                    // 2026-11-17 用户「怎么打开不了」：两种失败要分开说，
+                    // 不然用户以为是 App 坏了——路径不支持=卡片路径写法不对，
+                    // 文件不存在=AI 根本没把这个文件生成出来（改了内容但没落盘）。
+                    Toast.makeText(
+                        appContext,
+                        if (supported) "文件不存在：AI 可能只改了内容，没有真的导出这个文件"
+                        else "这个路径打不开（只支持 attachments/ 与 exports/）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
 
     // 2026-10-31：nearBottom 只服务于已删除的「回到底部」FAB（重复按钮），一并移除。
     // 「是否在底部」的唯一判定留在 MessageList 的 atBottom（!canScrollForward）。
+
+    // 2026-12-25 掉帧根修（同 sendCard 那组）：MessageList 的四个回调原来是**调用点内联
+    // lambda**——顶层每 55ms flush 重组一次就给全部可见 MessageBubble 换一批不等参数，
+    // Compose skip 失效，整屏历史气泡跟着重走。全部提到 remember；
+    // onSuggestion 例外要 remember(currentId)：input 的委托随会话切换重建。
+    val onOpenCompactOriginal = remember<(Long) -> Unit> { { compactOriginalFor = it } }
+    val onBookmarksExpanded = remember<(Boolean) -> Unit> { { bookmarksExpanded.value = it } }
+    val onMsgLongPress = remember<(ChatMessage) -> Unit> {
+        { haptics.perform(HapticEngine.Kind.ImpactLight); actionMsg = it }
+    }
+    val onSuggestion = remember(currentId) { { text: String -> input = text } }
 
     // v57 平板双栏：页面本体抽成 chatBody 供两个宿主复用——
     // 手机 = 自包 PredictiveBackOverlay（独立 Dialog 窗口，原路径零变化）；
@@ -720,6 +742,7 @@ fun ChatScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            // 2026-12-19 用户：顶栏太挤，缓存命中率胶囊挪进上下文面板。
                             // 权限：只显示所选档位
                             Text(
                                 PermModes.ALL.firstOrNull { it.key == currentPermMode }?.label ?: "—",
@@ -750,7 +773,14 @@ fun ChatScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                // 2026-12-14 用户「书签文字被 Python编程助手 挤没了」：
+                                // 长智能体名按声明顺序先吃宽度，排在后面的书签胶囊被挤到零宽。
+                                // 名字胶囊改成行内**唯一可伸缩项**（weight+省略号）——
+                                // Row 先量无 weight 的固定胶囊（含书签），名字只拿剩下的，
+                                // 放不下就截断，不再挤掉别人。
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
+                                    .weight(1f, fill = false)
                                     .clip(RoundedCornerShape(percent = 50))
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     .clickable { showAssistantPick = true }
@@ -960,12 +990,12 @@ fun ChatScreen(
                         // v47.1：本会话正在跑的多智能体协作（加载动画+第 k/n 步+实时秒数）
                         runningAgent = subAgentsRunning,
                         // v50：摘要卡「查看原文」→ 顶层挂独立查看页
-                        onOpenCompactOriginal = { compactOriginalFor = it },
-                        onBookmarksExpanded = { bookmarksExpanded.value = it },
+                        onOpenCompactOriginal = onOpenCompactOriginal,
+                        onBookmarksExpanded = onBookmarksExpanded,
                         // 长按消息 = 长按手势，按 Haptics.kt 映射表应为 ImpactLight（原来用 Select 偏轻，
                         // 手感更像"点中了一个选项"而不是"压住了这条消息"）
-                        onLongPress = { haptics.perform(HapticEngine.Kind.ImpactLight); actionMsg = it },
-                        onSuggestion = { input = it },
+                        onLongPress = onMsgLongPress,
+                        onSuggestion = onSuggestion,
                         assistantKey = assistantKey,
                         onSendCard = sendCard,
                         onExportCode = exportCode,
@@ -1142,12 +1172,48 @@ fun ChatScreen(
                     }
                     }
                 }
+                // @勾连选择器（2026-12-22 二次修）：上一版内联大菜单在布局流里，
+                // 键盘一弹就把输入框挤出屏幕、还收不起来。改为**锚定 Popup**——
+                // 零高度 Box 紧贴 InputBar 上方，Popup 底部对齐锚点向上展开：
+                // 不占布局流（输入框始终可见）、focusable=false（键盘/焦点不丢）、
+                // 点外部/返回键/继续打字都能收起。
+                // 真机复验补刀（2026-12-22）：Popup focusable=false 时**收不到按键**，
+                // dismissOnBackPress 形同虚设——BACK 穿透去退出整个会话页（实拍复现）。
+                // 返回键收起必须由页面级 BackHandler 在菜单打开期间接管。
+                androidx.activity.compose.BackHandler(enabled = showLinkPicker) {
+                    showLinkPicker = false
+                }
+                Box(Modifier.fillMaxWidth().height(0.dp)) {
+                    if (showLinkPicker) {
+                        androidx.compose.ui.window.Popup(
+                            alignment = androidx.compose.ui.Alignment.BottomCenter,
+                            onDismissRequest = { showLinkPicker = false },
+                            properties = androidx.compose.ui.window.PopupProperties(
+                                focusable = false,
+                                dismissOnBackPress = true,
+                                dismissOnClickOutside = true,
+                            ),
+                        ) {
+                            LinkPickSheet(
+                                onDismiss = { showLinkPicker = false },
+                                onPick = { ref, token ->
+                                    showLinkPicker = false
+                                    if (linkedRefs.none { it.kind == ref.kind && it.id == ref.id }) linkedRefs = linkedRefs + ref
+                                    // 替换输入框末尾的 @ 为完整 token
+                                    if (input.endsWith("@")) input = input.dropLast(1) + token + " "
+                                    else input = input + " " + token + " "
+                                },
+                            )
+                        }
+                    }
+                }
                 InputBar(
                     value = input,
                     onValueChange = { v ->
                         input = v
-                        // v8 @勾连：输入以 @ 结尾时弹选择器（光标在末尾的简化判定）
+                        // v8 @勾连：输入以 @ 结尾时弹选择器；继续打别的字立刻收起（不打断输入）
                         if (v.endsWith("@")) showLinkPicker = true
+                        else if (showLinkPicker) showLinkPicker = false
                     },
                     streaming = state.streaming,
                     onSend = sendCurrent,
@@ -1170,10 +1236,16 @@ fun ChatScreen(
                     pendingFiles = pendingFiles,
                     onOpenAttachment = openFilePreview,
                     onRemoveAttachment = { pf -> pendingFiles = pendingFiles.filterNot { it === pf } },
-                    // v53：压缩中指示——复用输入区进度文字槽位（流式优先；两者不同时发生）
+                    // v53：压缩中指示——复用输入区进度文字槽位（流式优先；两者不同时发生）。
+                    // 2026-12-10 措辞降噪：这个槽位亮起的大多数是轮尾滚动摘要（2800 token/12 条
+                    // 阈值，与模型窗口无关），原文案「正在压缩上下文…」让用户误以为窗口满了
+                    // （真机实录：1M 窗口才用 2%，一上午弹 12 次）。改说清楚它在整理摘要。
                     progressText = when {
                         state.streaming -> dpProgress
-                        state.compacting -> "正在压缩上下文…"
+                        state.compacting -> "正在整理对话摘要…"
+                        // 2026-12-24 池调度进度（换号/限流等待）：流式未开始时显示，
+                        // 让用户看到"在换号"而不是"卡死"。正文一到就清空（引擎侧）。
+                        state.progressLine.isNotEmpty() -> state.progressLine
                         else -> null
                     },
                 )
@@ -1222,23 +1294,64 @@ fun ChatScreen(
                 }
             }
             }
+            // ── 全屏覆盖层（2026-12-17 用户「上下文管理与压缩选择页面也打不开」根修之三）
+            //
+            // 病根：这五个 overlay（详细上下文编辑 / 作者注 / 压缩原文 / 调用轨迹 / 运行面板）
+            // 原来挂在 **chatBody 之外**——它们是 chatBody 的**兄弟节点**，落在外层布局里。
+            // 外层是纵向布局 → overlay 的 `fillMaxSize()` 只能拿到**剩余高度 0** →
+            // ① 内容被压成 0 高度 → 247 轮的文字**全部叠在一起**（真机实测）；
+            // ② 不透明底也只有 0 高 → **会话页照常透出来**，两层文字重影。
+            // 用户侧表现就是「点了没反应 / 页面是花的 / 打不开」。
+            //
+            // 修：把它们移进 chatBody 自己的 **Box**（满屏 + 后画 = 盖在会话内容之上）。
+            // ModalBottomSheet / Dialog 类（上下文面板、工作流面板…）是**独立窗口**，
+            // 不受此影响，不用动。
+            if (showContextEditor && currentId > 0L) {
+                // 2026-12-17 诊断埋点：页面真的挂载了吗（见按钮处的同款埋点）
+                android.util.Log.i("CtxEditor", "ContextEditorScreen 已挂载 session=$currentId")
+                ContextEditorScreen(
+                    sessionId = currentId,
+                    onDismiss = { showContextEditor = false },
+                    onCompacted = { compactVersion++ }
+                )
+            }
+            // v55 作者注面板（⋮ 菜单进入；上下文编辑器顶部有同款卡）
+            if (showAuthorNote && currentId > 0L) {
+                AuthorNoteSheet(sessionId = currentId, onDismiss = { showAuthorNote = false })
+            }
+            // v50：压缩原文独立查看页（摘要卡「查看原文」进入）
+            if (compactOriginalFor > 0L && currentId > 0L) {
+                val om = compactMarkers.firstOrNull { it.id == compactOriginalFor }
+                if (om != null) {
+                    CompactOriginalScreen(
+                        sessionId = currentId,
+                        marker = om,
+                        onDismiss = { compactOriginalFor = 0L }
+                    )
+                }
+            }
+            if (showTrace && currentId > 0L) {
+                CallTraceSheet(sessionId = currentId, onDismiss = { showTrace = false })
+            }
+            // v19.8：运行面板（⋮）
+            if (showRunPanel && currentId > 0L) {
+                io.github.m0use001.planability.ui.info.RunPanelSheet(
+                    streaming = state.streaming,
+                    modelName = chatModelName,
+                    assistantLabel = assistantLabel,
+                    plannerProgress = dpProgress,
+                    audit = runAudit,
+                    sessionId = currentId,
+                    onDismiss = { showRunPanel = false },
+                    onOpenTrace = { showRunPanel = false; showTrace = true },
+                    onOpenContext = { showRunPanel = false; showContext = true }
+                )
+            }
         }
     }
 
-    // v8 弹层：@勾连 / 会话权限 / 快捷记忆
-    if (showLinkPicker) {
-        LinkPickSheet(
-            onDismiss = { showLinkPicker = false },
-            onPick = { ref, token ->
-                showLinkPicker = false
-                if (linkedRefs.none { it.kind == ref.kind && it.id == ref.id }) linkedRefs = linkedRefs + ref
-                // 替换输入框末尾的 @ 为完整 token
-                if (input.endsWith("@")) input = input.dropLast(1) + token + " "
-                else input = input + " " + token + " "
-            }
-        )
-    }
-    // 十三期：权限入口已改为 chips 行内的档位下拉（PermModeMenu），SessionPermSheet 不再挂载
+    // v8 弹层：@勾连已内联到 InputBar 上方（2026-12-22，不再从底部弹）；
+    // 会话权限已改 chips 行档位下拉（PermModeSheet 不挂载）
     showMemoryQuick?.let { t ->
         MemoryQuickDialog(
             initialType = if (t == "/skill") "skill" else "feedback",
@@ -1331,49 +1444,22 @@ fun ChatScreen(
         )
     }
     // v47：详细上下文编辑（按轮选择性压缩）
-    if (showContextEditor && currentId > 0L) {
-        ContextEditorScreen(
-            sessionId = currentId,
-            onDismiss = { showContextEditor = false },
-            onCompacted = { compactVersion++ }
-        )
-    }
-    // v55 作者注面板（⋮ 菜单进入；上下文编辑器顶部有同款卡）
-    if (showAuthorNote && currentId > 0L) {
-        AuthorNoteSheet(sessionId = currentId, onDismiss = { showAuthorNote = false })
-    }
-    // v50：压缩原文独立查看页（摘要卡「查看原文」进入）
-    if (compactOriginalFor > 0L && currentId > 0L) {
-        val om = compactMarkers.firstOrNull { it.id == compactOriginalFor }
-        if (om != null) {
-            CompactOriginalScreen(
-                sessionId = currentId,
-                marker = om,
-                onDismiss = { compactOriginalFor = 0L }
-            )
-        }
-    }
-    if (showTrace && currentId > 0L) {
-        CallTraceSheet(sessionId = currentId, onDismiss = { showTrace = false })
-    }
-    // v19.8：运行面板（⋮）
-    if (showRunPanel && currentId > 0L) {
-        io.github.m0use001.planability.ui.info.RunPanelSheet(
-            streaming = state.streaming,
-            modelName = chatModelName,
-            assistantLabel = assistantLabel,
-            plannerProgress = dpProgress,
-            audit = runAudit,
-            sessionId = currentId,
-            onDismiss = { showRunPanel = false },
-            onOpenTrace = { showRunPanel = false; showTrace = true },
-            onOpenContext = { showRunPanel = false; showContext = true }
-        )
-    }
+    // 2026-12-17：全屏 overlay（详细上下文编辑 / 作者注 / 压缩原文 / 调用轨迹 / 运行面板）
+    // 已移入 chatBody 的 Box 内——原位挂在 chatBody 之外时，它们在外层纵向布局里
+    // 只能拿到 0 剩余高度 → 内容压扁叠字 + 会话页透出（见 chatBody 内的注释）。
     androidx.compose.runtime.LaunchedEffect(currentId, dvVersion, state.streaming) {
         if (currentId > 0L) {
             runAudit = runCatching { io.github.m0use001.planability.data.Graph.db.toolAuditDao().ofSession(currentId) }
                 .getOrDefault(emptyList())
+            // 2026-12-14：端点拒「工具+思考关」时 AiStream 会把会话档翻成自适应
+            // （onThinkingFallback → setSessionThinking），但内存里的思考档还是旧值 →
+            // 芯片会显示「关」而实际按自适应跑。**状态与显示必须同源**：每轮结束后
+            // 按库回填（只在两者不同时写，避免覆盖用户刚点的芯片）。
+            if (!state.streaming) {
+                Graph.chat.session(currentId)?.thinking?.let { dbThinking ->
+                    if (dbThinking != thinking) thinking = dbThinking
+                }
+            }
         }
     }
 
@@ -1403,15 +1489,30 @@ fun ChatScreen(
     if (showModelPicker) {
         ModelPickerSheet(
             currentModel = chatModelName,
-            onDismiss = { showModelPicker = false },
             thinking = thinking,
-            onSetThinking = { next ->
-                thinking = next
-                haptics.perform(HapticEngine.Kind.Tap)
-                if (currentId > 0L) scope.launch { Graph.chat.setSessionThinking(currentId, next) }
+            onThinkingChange = { k ->
+                thinking = k
+                if (currentId > 0L) scope.launch { Graph.chat.setSessionThinking(currentId, k) }
             },
+            onDismiss = { showModelPicker = false },
             onPick = { name ->
                 chatModelName = name
+                val localSpec = io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+                    .firstOrNull { it.pullName == name }
+                if (localSpec != null) {
+                    val requested = io.github.m0use001.planability.ai.local.migrateLocalProfile(thinking)
+                    val profile = if (io.github.m0use001.planability.ai.local
+                        .resolveLocalProfile(localSpec, requested).supported
+                    ) requested else localSpec.defaultProfile
+                    thinking = profile.id
+                    scope.launch {
+                        io.github.m0use001.planability.ai.local.LocalModelClient.select(appContext, name)
+                        io.github.m0use001.planability.ai.local.LocalModelClient.setProfile(appContext, profile)
+                    }
+                } else {
+                    // 切回云端：本地专属档位（non-reasoning/medium/ultra）归一为自适应，别泄漏到云端五档。
+                    thinking = ThinkingLevels.cloudLevelOf(thinking)
+                }
                 if (currentId > 0L) {
                     scope.launch {
                         Graph.chat.setSessionModel(currentId, name)
@@ -1562,7 +1663,9 @@ fun ChatScreen(
                 Spacer(Modifier.height(4.dp))
                 androidx.compose.material3.HorizontalDivider()
                 Spacer(Modifier.height(4.dp))
-                // 思考档：五选一（与首页发送设置同款）
+                // 思考档：云端五选一；端侧只有布尔开关，与首页发送设置同款收成三档
+                val localThinking = io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+                    .any { it.pullName == chatModelName }
                 Text(
                     "思考",
                     style = MaterialTheme.typography.labelMedium,
@@ -1573,10 +1676,14 @@ fun ChatScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    // v54 思考档五档：关 / 自适应 / low / high / max（DeepSeek 力度档）
-                    ThinkingLevels.ALL.forEach { k ->
-                        val label = ThinkingLevels.label(k)
-                        val on = thinking == k
+                    (if (localThinking) {
+                        io.github.m0use001.planability.ai.local.LocalEngine.availableProfiles(chatModelName).map { it.id }
+                    } else ThinkingLevels.ALL).forEach { k ->
+                        val label = ThinkingLevels.labelFor(k, localThinking)
+                        val on = if (localThinking) {
+                            ThinkingLevels.sliderIndexFor(thinking, true) ==
+                                ThinkingLevels.sliderIndexFor(k, true)
+                        } else thinking == k
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -1589,6 +1696,14 @@ fun ChatScreen(
                                 .clickable {
                                     haptics.perform(HapticEngine.Kind.Select)
                                     thinking = k
+                                    if (localThinking) {
+                                        io.github.m0use001.planability.ai.local.LocalProfile.of(k)?.let { profile ->
+                                            scope.launch {
+                                                io.github.m0use001.planability.ai.local.LocalModelClient
+                                                    .setProfile(appContext, profile)
+                                            }
+                                        }
+                                    }
                                     if (currentId > 0L) scope.launch { Graph.chat.setSessionThinking(currentId, k) }
                                 }
                                 .padding(vertical = 10.dp),
@@ -1602,6 +1717,19 @@ fun ChatScreen(
                             )
                         }
                     }
+                }
+                if (localThinking) {
+                    val profile = io.github.m0use001.planability.ai.local.migrateLocalProfile(thinking)
+                    val resolved = io.github.m0use001.planability.ai.local.resolveLocalProfile(
+                        io.github.m0use001.planability.ai.local.LocalEngine.specFor(chatModelName), profile
+                    )
+                    Text(
+                        "思考${if (resolved.thinking) "开" else "关"} · " +
+                            "${resolved.contextTokens / 1024}K 上下文；思考过程会并入正文。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
                 }
                 // 2026-11-01：权限档与上下文用量也从输入区药丸行搬进来——
                 // 「这一轮怎么发」相关的开关集中在同一张面板，输入区上方不再有任何胶囊。
@@ -1738,6 +1866,7 @@ fun ChatScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    // 2026-12-19 用户：缓存命中率也挪进上下文面板，这行只留上下文百分比。
                 }
                 // 2026-10-31 信息行减密：低频的「悬浮窗输入」从输入区药丸行挪进设置面板。
                 // 权限药丸那行原来 4 枚药丸横排（模型/上下文/权限/悬浮窗），小屏上挤成一片；
@@ -2232,11 +2361,12 @@ private fun MessageList(
                     if (io.github.m0use001.planability.BuildConfig.DEBUG && !autoFollow) android.util.Log.d("ChatFollow", "collector: bottom -> autoFollow=true")
                     autoFollow = true
                     sawDrag = false
-                } else if (lastScrolling && !scrolling &&
-                    !io.github.m0use001.planability.core.ProgrammaticScroll.active() &&
+                } else if (!io.github.m0use001.planability.core.ProgrammaticScroll.active() &&
                     sawDrag
                 ) {
-                    if (io.github.m0use001.planability.BuildConfig.DEBUG) android.util.Log.d("ChatFollow", "collector: stop not-at-bottom sawDrag -> autoFollow=false")
+                    // 2026-12-08：原判据等「停稳」才关跟随，流式钳底期间滚动态几乎不落
+                    // false → 用户上滑被一直拽回底（卡住）。改为「真拖过 + 不在底」即关。
+                    if (io.github.m0use001.planability.BuildConfig.DEBUG) android.util.Log.d("ChatFollow", "collector: dragged not-at-bottom -> autoFollow=false")
                     autoFollow = false
                 }
                 lastScrolling = scrolling
@@ -2259,105 +2389,8 @@ private fun MessageList(
                 }
             }
     }
-    // 2026-11-20 用户诊断需求（跨线 ui/info）：「加一个追踪器，盯着屏幕上某个点相较于
-    // 整体会话的位置（例如从下往上看 20% 处），我滚动几下，你看看位置变化是不是平滑曲线」。
-    // 只在 debug 包且**滚动进行中**采样（视口固定点 → 会话内容坐标 + 像素速度来源），
-    // 停稳后把结果交给 debug 浮层（画曲线）；不参与任何滚动决策，release 包恒关。
-    //
-    // 2026-11-21 采样改为**事件驱动**：把 `isScrollInProgress` 和 `layoutInfo` 绑进同一个
-    // snapshotFlow——滚动时布局每帧变化 → 每帧采一条；停手时 `isScrollInProgress` 翻 false
-    // → 收尾出结果。原来的 `collectLatest + while(true){ withFrameNanos }` 在多次手势后
-    // 偶发拿不到数据（用户实测浮层不出现），机制太重且难以取证，故换掉。
-    var lastTrace by remember { mutableStateOf<io.github.m0use001.planability.core.ScrollTrace.Result?>(null) }
-    val traceCtx = androidx.compose.ui.platform.LocalContext.current
-    // 2026-12-06 程序轮追踪修：LaunchedEffect(listState) 的闭包会捕获首个组合的旧 `state`，
-    // 直接读 state.streaming 永远是 false（用户实测「发了一条消息追踪器一直不出现」）。
-    // 上面已有的 `streamingNow by rememberUpdatedState(state.streaming)` 正是 Snapshot
-    // 桥——snapshotFlow 里读它（委托读 State.value）即可感知流式翻转，这里直接复用。
-    LaunchedEffect(listState) {
-        val trace = io.github.m0use001.planability.core.ScrollTrace
-        if (!trace.enabled) return@LaunchedEffect
-        var wasScrolling = false
-        // 2026-12-06 用户「现在要测的是程序滚动，不是人滚动」+ 首轮实测「3 秒流式只采到
-        // n=4」：流式跟随的钳底是每 chunk 一两帧的瞬时滚动，snapshotFlow(layoutInfo) 只在
-        // 布局变化时发 —— 抽搐的高频抖动（先顶对齐再钳回，两帧内完成）全被漏掉。
-        // 改为**逐帧采样**（60Hz withFrameNanos）：滚动/程序跟随期间每帧一条，
-        // 采样成本 ≤ 一次布局快照读取，debug 专属。
-        while (true) {
-                // 空闲降频：既不滚动也不跟随流式时 50ms 轮询一次即可（别让 debug 包 60Hz 空转）。
-                if (!listState.isScrollInProgress && !(streamingNow && autoFollow) && !wasScrolling) {
-                    kotlinx.coroutines.delay(50)
-                    continue
-                }
-                androidx.compose.runtime.withFrameNanos { }
-                val info = listState.layoutInfo
-                val active = listState.isScrollInProgress || (streamingNow && autoFollow)
-                if (active) {
-                    if (!wasScrolling) {
-                        wasScrolling = true
-                        trace.beginScroll()
-                        if (io.github.m0use001.planability.BuildConfig.DEBUG) android.util.Log.d(
-                            "ChatTrace", "round begin scrolling=${listState.isScrollInProgress} streaming=$streamingNow autoFollow=$autoFollow items=${info.totalItemsCount}"
-                        )
-                    }
-                    val vpStart = info.viewportStartOffset
-                    val vpEnd = info.viewportEndOffset
-                    val span = (vpEnd - vpStart).toFloat()
-                    val frac = trace.anchoredFractionFromBottom
-                    val pointY = vpEnd - span * frac
-                    val item = info.visibleItemsInfo.firstOrNull {
-                        pointY >= it.offset && pointY < it.offset + it.size
-                    } ?: info.visibleItemsInfo.minByOrNull {
-                        kotlin.math.abs((it.offset + it.size / 2).toFloat() - pointY)
-                    }
-                    if (item != null) {
-                        trace.sample(
-                            frameNanos = System.nanoTime(),
-                            firstIndex = listState.firstVisibleItemIndex,
-                            firstOffset = listState.firstVisibleItemScrollOffset,
-                            pointY = pointY,
-                            ptIndex = item.index,
-                            ptOffset = item.offset,
-                            ptSize = item.size,
-                            dragged = listDragged,
-                            programmatic = io.github.m0use001.planability.core.ProgrammaticScroll.active(),
-                            canScrollForward = listState.canScrollForward,
-                            anchorSize = info.visibleItemsInfo
-                                .firstOrNull { it.index == listState.firstVisibleItemIndex }?.size ?: -1,
-                        )
-                    }
-                } else if (wasScrolling) {
-                    wasScrolling = false
-                    val r = trace.endScroll()
-                    if (io.github.m0use001.planability.BuildConfig.DEBUG) android.util.Log.d(
-                        "ChatTrace", "round end n=${r?.frames ?: -1} scrolling=${listState.isScrollInProgress} streaming=$streamingNow autoFollow=$autoFollow items=${listState.layoutInfo.totalItemsCount}"
-                    )
-                    if (r != null) {
-                        // 2026-11-21：浮层**延后 140ms 挂载**——它自己也是 Surface+Canvas，
-                        // 若和「停手那一帧」同帧组合，会让调试版多出一次几十毫秒的抽动，
-                        // 正好污染用户对「停止时才卡一下」的判断（release 无浮层）。
-                        scope.launch {
-                            kotlinx.coroutines.delay(140)
-                            lastTrace = r
-                        }
-                        // 原始采样落盘（debug 专属）：等停手后 1s 的帧监视跑完再写，
-                        // 文件里带上「停手后哪几帧掉」——用来分辨是真渲/重排，还是浮层/Toast。
-                        // 必须离开主线程（停手那一帧同步写十几 KB 文件本身就是卡顿来源）。
-                        val raw = r.raw
-                        val dir = traceCtx.filesDir
-                        Thread {
-                            Thread.sleep(1000)
-                            runCatching {
-                                java.io.File(dir, "scrolltrace.txt")
-                                    .writeText(raw + trace.postStopText())
-                            }
-                        }.start()
-                    }
-                    // 2026-11-21：停手不再弹 Toast——每次手势一次 IPC + 系统窗口插入，
-                    // 正是「停手顿一下」的可疑来源之一；浮层 140ms 后照样给读数。
-                }
-            }
-    }
+    // 2026-12-06（phone-b）：滚动诊断追踪器已撤（抽搐根修 CLAMP_PX/锚点恢复已装机验证），
+    // 浮层 / 逐帧采样 / measure·draw 探针 / files/scrolltrace.txt 读数全部移除。
     // 2026-11-14 用户「上下滑动还是卡」三段修：会话打开即**后台预热全部公式**——
     // 之前只有滑到哪渲到哪，首滑必有一段 fallback→位图换高跳变（正文在指下重排）。
     // 预热排 background 档、永远让位给可见 item 的交互渲染（见 MarkdownMath
@@ -2380,6 +2413,18 @@ private fun MessageList(
     }
     LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.id, state.streaming) {
         if (state.messages.isEmpty()) return@LaunchedEffect
+        // 2026-12-18 用户「AI 输出时还是掉帧」根修：**流式输出期间不做公式预热**。
+        //
+        // 病根：这个 LaunchedEffect 的 key 含 `state.messages.size` + `lastOrNull()?.id`
+        // → **流式时每来一条消息就重启一次协程**，于是每 55ms 把 1000+ 条消息**全量重扫**：
+        // 重新 map 出 1000+ 元素的 List、重新遍历每条消息的每个公式，
+        // 每条公式还要算一次 **SHA-1**（hasDisk → diskName）并拼一次长字符串（peek → key）。
+        // 实测量级：3000 条公式 × 18 轮/秒 ≈ **每秒五万次 SHA-1 + 十万次字符串分配**，
+        // 全在 Dispatchers.Default 上抢 CPU → **流式输出期间 UI 掉帧**。
+        //
+        // 修：流式期间**直接不跑**（流式结束 state.streaming 翻回 false → 本 effect 自动重启
+        // → 那时再补跑一遍，用户滑到时公式照样已缓存）。
+        if (state.streaming) return@LaunchedEffect
         val fontPx = warmFontPx
         val colorArgb = warmColorArgb
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -2393,7 +2438,13 @@ private fun MessageList(
     // 切到别的会话/别的历史的公式仍没落盘，滑过去就是裸 LaTeX。这里在**进程内跑一次**
     // 全库预热（所有会话里含 `$` 的消息 + 全部笔记正文）；已在磁盘的会被 warmUpFormulas
     // 直接跳过，所以第二次进来几乎零成本。
-    LaunchedEffect(Unit) {
+    // key 带上 state.streaming：流式期间跳过（位图渲染是 CPU 大户，抢 CPU = 掉帧），
+    // 流式结束自动补跑一次。
+    LaunchedEffect(Unit, state.streaming) {
+        // 2026-12-18 用户「AI 输出时还是掉帧」：流式输出期间**不做全库预热**。
+        // 全库预热要渲 300 张位图（jlatexmath 解析 + 光栅化，CPU 密集），
+        // 与流式解码抢同一个 CPU 池 → 掉帧。流式结束后本 effect 自动重启并补跑。
+        if (state.streaming) return@LaunchedEffect
         val fontPx = warmFontPx
         val colorArgb = warmColorArgb
         val screenPx = warmScreenPx
@@ -2401,8 +2452,15 @@ private fun MessageList(
             runCatching {
                 val all = Graph.chat.allMathContents() +
                     runCatching { Graph.notes.allNotes().map { it.content } }.getOrDefault(emptyList())
+                // 2026-12-17 用户「又闪退了」：**全库预热限量**。
+                // 原来 maxFormulas 默认无限 = 全库 397 条含公式消息逐条渲位图，
+                // 撞上 256MB 堆上限 → OOM 闪退（真机栈实锤）。现在：
+                // ① 一次最多渲 300 条（超出部分下次进会话再补）；
+                // ② warmUpFormulas 内部还有内存水位闸（MemoryGuard），堆紧就收手。
+                // 磁盘缓存不丢——已渲的照样留在磁盘，下次命中即跳过。
                 io.github.m0use001.planability.ui.notes.warmUpFormulas(
                     all, fontPx, colorArgb, screenPx = screenPx,
+                    maxFormulas = 300,
                 )
             }
         }
@@ -2532,7 +2590,7 @@ private fun MessageList(
                     }
                     Box(
                         Modifier.padding(top = topPad)
-                            .chatItemMeasureProbe().chatItemDrawProbe()
+                            
                     ) {
                         MessageBubble(
                             msg, isLastMsg, onLongPress, userTexts, onSendCard, onExportCode, onOpenFile,
@@ -2548,7 +2606,7 @@ private fun MessageList(
                 } else when (val node = (item as MessageListItem.Whole).node) {
                     is ChatNode.Chain -> Box(
                         Modifier.padding(top = topPad)
-                            .chatItemMeasureProbe().chatItemDrawProbe()
+                            
                     ) {
                         ProcessChainBlock(
                             node.msgs, onOpenFile,
@@ -2563,7 +2621,7 @@ private fun MessageList(
                         val isLastMsg = state.messages.lastOrNull()?.id == msg.id
                         Box(
                             Modifier.padding(top = topPad)
-                                .chatItemMeasureProbe().chatItemDrawProbe()
+                                
                         ) {
                             MessageBubble(
                                 msg, isLastMsg, onLongPress, userTexts, onSendCard, onExportCode, onOpenFile,
@@ -2608,7 +2666,14 @@ private fun MessageList(
             //   就置位（ChatEngine StreamEvent.ToolCallDelta），拿它当挂载条件兜住。
             val argsPhase = state.streaming && streamRow != null &&
                 streamRow.toolCallsJson.isBlank() && state.callingTool.isNotBlank()
-            if (state.streaming && streamRow != null &&
+            // 2026-12-20（用户「调用工具会出现 2 个加载中动画，2 个计时器」）：
+            // 流式行一旦进了过程链块（assistant 的 toolCallsJson + 工具回执已落库），
+            // 链头已经显示「转圈 + 正在工作 N 秒：<动作>」——底部再挂一行 LiveToolRow
+            // 就是双份（两个转圈 + 两个秒数）。链块在时不加底部活行，只有还没成链
+            // （参数生成期 / 第一条回执未落库）才用 LiveToolRow 兜底。
+            val streamInChain = state.streamingId != null &&
+                nodes.any { n -> n is ChatNode.Chain && n.msgs.any { m -> m.id == state.streamingId } }
+            if (state.streaming && streamRow != null && !streamInChain &&
                 (streamRow.toolCallsJson.isNotBlank() || argsPhase)
             ) {
                 item(key = "live-tools") {
@@ -2682,38 +2747,6 @@ private fun MessageList(
             // 2026-11-21 切条：节点序号 → 条目序号
             itemIndexOfNode = { nodeStartItem[it.coerceIn(0, nodes.size)] },
         )
-        // 2026-11-21 用户「停手时还是会顿一下」实测：停手后 0~100ms 内**没有**长帧，
-        // 长帧出现在 t≈168ms / 351ms —— 正是这个调试浮层挂载/绘制的那两帧（25ms）。
-        // 所以浮层默认**不挂**（数据照样写 files/scrolltrace.txt，需要读数去取），
-        // 别让调试面板冒充产品缺陷。要看面板时把 ScrollTrace.showOverlay 打开。
-        if (io.github.m0use001.planability.BuildConfig.DEBUG &&
-            io.github.m0use001.planability.core.ScrollTrace.showOverlay
-        ) {
-            lastTrace?.let { r ->
-                val stallSnippet = remember(r, nodesNow) {
-                    // 切条后 stallFi 是**条目**序号，转回节点序号再取摘要
-                    val fi = r.stallFi
-                    val ni = if (fi < 0) -1
-                    else nodesNow.indices.lastOrNull { nodeStartItem[it] <= fi } ?: -1
-                    nodesNow.getOrNull(ni)?.let { nd ->
-                        when (nd) {
-                            is ChatNode.Single -> nd.msg.content.take(14)
-                            is ChatNode.Chain -> nd.msgs.lastOrNull()?.content?.take(14)
-                            else -> null
-                        }
-                    }
-                }
-                // 2026-12-06 用户「追踪器不能挡我触屏输入」：点浮层即消失；手指一上列表
-                // （拖拽）也自动摘掉，调试面板绝不挡操作。
-                ScrollTraceOverlay(
-                    r, stallSnippet, Modifier.align(Alignment.BottomStart),
-                    onDismiss = { lastTrace = null },
-                )
-                LaunchedEffect(listDragged) {
-                    if (listDragged) lastTrace = null
-                }
-            }
-        }
         // 2026-11-08 用户「『最新』按钮显示延迟」：原来跟着 autoFollow 走，而 autoFollow
         // 要等**滚动彻底停止**才置 false——长距离惯性滚动期间胶囊一直不出现，看起来就是"延迟"。
         // 改成**位置判定**：只要视口离了底部（!atBottom，含惯性中）就显示，跟随中（钉底）
@@ -2926,7 +2959,8 @@ internal fun MessageBubble(
                     ThinkingRow(callingTool, msg.createdAt)
                 } else {
                     // v10：写完一段渲染一段——完整段落实时走 MarkdownView，未写完的尾巴纯文本+光标
-                    val (stable, tail) = splitStreamingContent(msg.content)
+                    // 2026-12-25：分段结果 remember(msg.content)（18Hz flush 内同一内容不重扫全文）
+                    val (stable, tail) = remember(msg.content) { splitStreamingContent(msg.content) }
                     if (stable.isNotBlank()) {
                         MarkdownView(stable, chatCodeBar = false)
                     }
@@ -3255,25 +3289,29 @@ internal fun LiveToolRow(head: ChatMessage, msgs: List<ChatMessage>, callingTool
     // 上千字正文当参数吐出来，行内已有正文、ThinkingRow 不显示，界面只剩光标（用户
     // 「以为卡死了」）。这时 calls 还是空的，标签取引擎的 callingTool。
     val argsPhase = calls.isEmpty() && callingTool.isNotBlank()
-    val label = toolLabel(pending?.name ?: calls.firstOrNull()?.name ?: callingTool)
+    val current = pending ?: calls.firstOrNull()
+    val label = toolLabel(current?.name ?: callingTool)
+    // 2026-12-18（逆向 ZCode 工具链显示）：活行=状态动词+具体目标（「正在读取 · 项目文件/x」），
+    // 不是只报工具名。目标从参数里抽（见 ToolChainDisplay.toolCallTarget）。
+    val actionText = if (current != null) toolCallHeadline(current, running = true) else label
     val secs = run {
         tick   // 订阅：只写不读的 State 不触发重组，秒数会冻死（2026-11-11 真机实报）
         ((System.currentTimeMillis() - head.createdAt) / 1000L).coerceAtLeast(0L)
     }
+    // 2026-12-25 DSH 对标：`⚙` emoji 退场，统一 14dp LoadingIndicator + Material 图标体系；
+    // 目标按 DSH LIVE_TOOL_DETAIL_MAX_CHARS=160 单行归一化截断，长路径/长 query 不撑破活行。
+    val verb = if (argsPhase) "正在准备 $label" else compactDetail(actionText)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth()
     ) {
-        // v47.1 用户「多智能体协作要加加载动画与实时工作时长」：文字行前挂活转圈
-        // （形状 morph 循环，比静态文字明显"在工作"）
         androidx.compose.material3.LoadingIndicator(
             Modifier.size(14.dp),
             color = MaterialTheme.colorScheme.primary
         )
         Spacer(Modifier.width(6.dp))
         Text(
-            // 参数生成期说清是"正在准备参数"——用户看了一眼就知道没卡死
-            if (argsPhase) "⚙ 正在准备 $label · $secs 秒" else "⚙ $label · $secs 秒",
+            "$verb · ${formatRunDuration(secs * 1000L)}",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -3315,8 +3353,9 @@ private fun LiveAgentRow(run: io.github.m0use001.planability.ai.ptl.SubAgentRun)
             color = MaterialTheme.colorScheme.primary
         )
         Spacer(Modifier.width(6.dp))
+        // 2026-12-25 DSH 对标：🤝 emoji 退场、秒数口径统一 formatRunDuration
         Text(
-            "🤝 ${run.title} · 第 ${run.stepNo}/${run.total} 步 · $secs 秒" +
+            "${run.title} · 第 ${run.stepNo}/${run.total} 步 · ${formatRunDuration(secs * 1000L)}" +
                 (run.currentLabel?.let { " · $it" } ?: ""),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
@@ -3334,7 +3373,12 @@ private fun ProcessChainBlock(
     active: Boolean = false
 ) {
     val haptics = LocalHaptics.current
-    val reasoning = msgs.firstOrNull { it.reasoning.isNotBlank() }?.reasoning.orEmpty()
+    // 2026-12-19（照抄 ZCode）：链里每条 assistant 的 reasoning 都是链成员（ZCode summaryGroup
+    // 的 F_n 把 reasoning 行与可折叠工具调用行归进同一组），展开时每条一个「思考」行；
+    // 原来只取 firstOrNull → 后面几轮的思考整块丢失。
+    val reasonings = remember(msgs) {
+        msgs.mapNotNull { m -> m.reasoning.takeIf { it.isNotBlank() } }
+    }
     val calls = remember(msgs) { parseChainCalls(msgs) }
     val results = msgs.filter { it.role == "tool" }
     // 2026-11-01 用户：过程链**默认收起，只显示工作耗时**——展开才看得到逐条步骤。
@@ -3343,22 +3387,30 @@ private fun ProcessChainBlock(
     var openStep by remember(msgs.first().id) { mutableIntStateOf(-1) }
     // 返回内容再深一层：点「返回 …」才展开某次调用的回执正文
     var openResultId by remember(msgs.first().id) { mutableStateOf<String?>(null) }
-    val thinkingIndex = if (reasoning.isNotBlank()) 0 else -1
-    val toolsIndex = when {
-        calls.isEmpty() -> -1
-        thinkingIndex == 0 -> 1
-        else -> 0
-    }
+    val toolsIndex = if (calls.isEmpty()) -1 else reasonings.size
     // 工作耗时：这条链从第一句到最后的回执之间的跨度（毫秒）
     val spanMs = remember(msgs) {
         (msgs.maxOfOrNull { it.createdAt } ?: 0L) - (msgs.minOfOrNull { it.createdAt } ?: 0L)
     }
-    val workLabel = if (spanMs <= 0L) "已工作" else "已工作 ${(spanMs / 1000L).coerceAtLeast(0L)} 秒"
-    // 2026-11-12 用户实录（「工具运行时还是缺运行中动画与计时，看起来跟卡了一样」）：
-    // 链头「已工作 N 秒」的 N 是**已落库消息之间的跨度**（remember(msgs) 冻结缓存），
-    // 工具执行期间数字不跳、图标也静态——而带动画+计时的 LiveToolRow 挂在列表最底部，
-    // 用户往上翻就看不见。活跃轮改为：链头挂 LoadingIndicator + 从链首到**当前时刻**
-    // 的实时秒数（每秒跳）；链结束后回到冻结跨度（active=false，tick 停）。
+    // 2026-12-25 DSH TurnProcessNodeView：收尾用「已完成，用时 X秒」，统计仍沿用 ZCode 词表
+    val stats = remember(calls) { chainStatistics(calls) }
+    val workLabel = buildString {
+        append(if (spanMs <= 0L) "已完成" else settledTurnLabel(spanMs, stopped = false, failed = false))
+        append("：").append(stats)
+    }
+    // 一次调用的回执（id 三态匹配，与展开区同一份判据）；无回执=尚未返回
+    val resultOf: (ChainCall) -> ChatMessage? = { call ->
+        results.firstOrNull { r ->
+            val k = r.toolCallId
+            k == call.id || k.substringBefore('#') == call.id || k.substringAfterLast('#') == call.id
+        }
+    }
+    // 2026-12-25 DSH 对标（真源 see ToolChainDisplay.kt）：
+    //  • pendingCall 取**第一条**未回执调用（本引擎串行执行，lastOrNull 报的是排在队尾还没开始的，
+    //    与 LiveToolRow 的 firstOrNull 相反 = 状态错报）；
+    //  • 收尾标签用「已完成，用时 X秒」（DSH TurnProcessNodeView），同时保留 append("：").append(stats)；
+    //  • 展开体拆成独立 ChainExpandedBody，1Hz tick 只重组链头一行，不再把展开的思考/工具/回执整棵重走。
+    val pendingCall = calls.firstOrNull { resultOf(it) == null }
     var tick by remember(msgs.first().id) { mutableIntStateOf(0) }
     LaunchedEffect(active) {
         if (active) while (true) { kotlinx.coroutines.delay(1000); tick++ }
@@ -3367,8 +3419,21 @@ private fun ProcessChainBlock(
     val liveLabel = if (active) {
         tick   // 订阅：只写不读的 State 不触发重组，秒数会冻死（2026-11-11 真机实报同源）
         val s = ((System.currentTimeMillis() - chainStart) / 1000L).coerceAtLeast(1L)
-        "正在工作 $s 秒"
+        val action = pendingCall?.let { toolCallHeadline(it, running = true) }.orEmpty()
+            .ifBlank { thinkingProcessTitle(calls) }
+        "正在工作 ${formatRunDuration(s * 1000L)}：$action"
     } else null
+    val clickHeader = remember(msgs.first().id) {
+        { haptics.perform(HapticEngine.Kind.Tap); chainOpen = !chainOpen }
+    }
+    val onOpenStep = remember(msgs.first().id) { { i: Int ->
+        haptics.perform(HapticEngine.Kind.Tap)
+        openStep = if (openStep == i) -1 else i
+    } }
+    val onToggleResult = remember(msgs.first().id) { { id: String ->
+        haptics.perform(HapticEngine.Kind.Tap)
+        openResultId = if (openResultId == id) null else id
+    } }
 
     Column(Modifier.fillMaxWidth()) {
         ChainStepRow(
@@ -3378,24 +3443,58 @@ private fun ProcessChainBlock(
             leading = if (liveLabel != null) {
                 @Composable { LoadingIndicator(Modifier.size(14.dp), color = MaterialTheme.colorScheme.primary) }
             } else null,
-            onClick = {
-                haptics.perform(HapticEngine.Kind.Tap)
-                chainOpen = !chainOpen
-            }
+            onClick = clickHeader
         )
         AnimatedVisibility(chainOpen, enter = Motion.expandIn, exit = Motion.collapseOut) {
-            Column(Modifier.padding(start = 22.dp)) {
-        if (thinkingIndex >= 0) {
+            ChainExpandedBody(
+                msgs = msgs, reasonings = reasonings, calls = calls, results = results,
+                active = active, openStep = openStep, openResultId = openResultId,
+                onOpenStep = onOpenStep, onToggleResult = onToggleResult
+            )
+        }
+    }
+}
+
+/**
+ * 过程链展开体（2026-12-25 从 ProcessChainBlock 拆出）：
+ * 参数全稳定、回调 remember 化 → 链头的 1Hz 秒表跳动时整棵详情被 Compose skip，
+ * 长思考/多工具回执不再每秒重排一次。
+ *
+ * 视觉口径对齐 DSH 0.16.0（ui-chat step-process.ts + ui-tool ToolRow.tsx）：
+ *  • 思考行标题用 thinkingProcessTitle（「正在分析请求」/「{已做}，正在思考下一步」）；
+ *  • 工具调用按 ToolFamily 分族（族图标 + 族标题 + 计数），不再一个「查阅 · N 次」大桶；
+ *  • 逐调用行 = 三态动词 + compactDetail(目标) + 状态图标 + 耗时；失败行给 toolFailureReason；
+ *  • 参数默认不裸铺（DSH 展开才格式 JSON），展开后 compactDetail 160 字预览 + 全文可再点开。
+ */
+@Composable
+private fun ChainExpandedBody(
+    msgs: List<ChatMessage>,
+    reasonings: List<String>,
+    calls: List<ChainCall>,
+    results: List<ChatMessage>,
+    active: Boolean,
+    openStep: Int,
+    openResultId: String?,
+    onOpenStep: (Int) -> Unit,
+    onToggleResult: (String) -> Unit,
+) {
+    val toolsIndex = if (calls.isEmpty()) -1 else reasonings.size
+    val resultOf: (ChainCall) -> ChatMessage? = { call ->
+        results.firstOrNull { r ->
+            val k = r.toolCallId
+            k == call.id || k.substringBefore('#') == call.id || k.substringAfterLast('#') == call.id
+        }
+    }
+    Column(Modifier.padding(start = 22.dp)) {
+        reasonings.forEachIndexed { ti, reasoning ->
             ChainStepRow(
                 icon = Icons.Rounded.Psychology,
-                label = "思考 · ${reasoning.length} 字",
-                open = openStep == thinkingIndex,
-                onClick = {
-                    haptics.perform(HapticEngine.Kind.Tap)
-                    openStep = if (openStep == thinkingIndex) -1 else thinkingIndex
-                }
+                label = if (active && ti == reasonings.lastIndex) thinkingProcessTitle(calls)
+                        else "思考 · ${reasoning.length} 字",
+                open = openStep == ti,
+                onClick = { onOpenStep(ti) }
             )
-            AnimatedVisibility(openStep == thinkingIndex, enter = Motion.expandIn, exit = Motion.collapseOut) {
+            AnimatedVisibility(openStep == ti, enter = Motion.expandIn, exit = Motion.collapseOut) {
                 ChainDetail {
                     // 2026-12-05 用户「再高也要完整显示」：过程链里展开的思考不再 take(2000) 截断。
                     Text(
@@ -3407,83 +3506,134 @@ private fun ProcessChainBlock(
             }
         }
         if (toolsIndex >= 0) {
-            val names = calls.map { toolLabel(it.name) }.distinct().joinToString("、")
+            // DSH 活动分族：按 ToolFamily 出现顺序分组，族标题=「已读取文件 · 3 项」形态
+            val groups = calls.groupBy { toolFamily(it.name) }.entries.toList()
             ChainStepRow(
                 icon = Icons.Rounded.Build,
-                label = "查阅 · ${calls.size} 次（$names）",
+                label = "${processActivityTitle(calls)} · ${calls.size} 次",
                 open = openStep == toolsIndex,
-                onClick = {
-                    haptics.perform(HapticEngine.Kind.Tap)
-                    openStep = if (openStep == toolsIndex) -1 else toolsIndex
-                }
+                onClick = { onOpenStep(toolsIndex) }
             )
             AnimatedVisibility(openStep == toolsIndex, enter = Motion.expandIn, exit = Motion.collapseOut) {
                 ChainDetail {
-                    calls.forEachIndexed { idx, call ->
-                        if (idx > 0) Spacer(Modifier.height(8.dp))
-                        Text(
-                            toolLabel(call.name),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        val argLines = toolArgLines(call.name, call.args)
-                        if (argLines.isNotBlank()) {
+                    groups.forEachIndexed { gi, (family, groupCalls) ->
+                        if (gi > 0) Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(family.icon, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                argLines,
-                                style = MaterialTheme.typography.bodySmall,
+                                "${toolFamilyVerb(family, ToolPhase.DONE)} · ${groupCalls.size} 项",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        // 返回内容再深一层：点「返回」才展开（用户 2026-10-31：返回内容要多点一下）
-                        val result = results.firstOrNull { r ->
-                            val k = r.toolCallId
-                            k == call.id || k.substringBefore('#') == call.id || k.substringAfterLast('#') == call.id
-                        }
-                        if (result != null) {
-                            val expandedResult = openResultId == call.id
+                        Spacer(Modifier.height(4.dp))
+                        groupCalls.forEachIndexed { idx, call ->
+                            if (idx > 0) Spacer(Modifier.height(8.dp))
+                            val result = resultOf(call)
+                            val running = result == null && active
+                            val status = toolResultStatus(result?.content, running)
+                            val failReason = result?.content?.let { toolFailureReason(it) }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clickable {
-                                        haptics.perform(HapticEngine.Kind.Tap)
-                                        openResultId = if (expandedResult) null else call.id
-                                    }
-                                    .padding(top = 3.dp, bottom = 2.dp)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
+                                val statusIcon = when (status) {
+                                    ToolResultStatus.COMPLETED -> Icons.Rounded.CheckCircle
+                                    ToolResultStatus.FAILED, ToolResultStatus.DENIED -> Icons.Rounded.ErrorOutline
+                                    ToolResultStatus.STOPPED -> Icons.Rounded.Block
+                                    ToolResultStatus.RUNNING -> null
+                                }
+                                if (statusIcon != null) {
+                                    Icon(
+                                        statusIcon, null, Modifier.size(14.dp),
+                                        tint = if (status == ToolResultStatus.FAILED || status == ToolResultStatus.DENIED)
+                                            MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    androidx.compose.material3.LoadingIndicator(
+                                        Modifier.size(14.dp), color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
                                 Text(
-                                    if (expandedResult) "收起返回" else "返回 · ${resultSummary(result)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    toolCallHeadline(call, running),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
-                                Spacer(Modifier.width(3.dp))
+                                Spacer(Modifier.width(6.dp))
                                 Text(
-                                    if (expandedResult) "⌄" else "›",
+                                    status.label,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = if (status == ToolResultStatus.FAILED ||
+                                        status == ToolResultStatus.DENIED
+                                    ) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            AnimatedVisibility(
-                                expandedResult,
-                                enter = Motion.expandIn,
-                                exit = Motion.collapseOut
-                            ) {
-                                // 2026-11-14 同 ToolResultRow：回执正文走 MarkdownView，
-                                // 别再让 `**粗体**`/`$公式$`/表格原样裸显示。
-                                // 2026-12-05 用户「再高也要完整显示」：回执正文不再 take(2000) 截断。
-                                MarkdownView(
-                                    result.content
-                                        .removePrefix("[OK] ").removePrefix("[FAIL] ")
-                                        .removePrefix("[DENIED] ")
+                            // DSH ToolRow：折叠态零参数 JSON 序列化；展开时才格式化，160 字摘要
+                            val argPreview = remember(call.id, call.args) {
+                                toolArgLines(call.name, call.args).let { compactDetail(it) }
+                            }
+                            if (argPreview.isNotBlank()) {
+                                Text(
+                                    argPreview,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            if (failReason != null) {
+                                Text(
+                                    failReason,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            if (result != null) {
+                                val expandedResult = openResultId == call.id
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clickable { onToggleResult(call.id) }
+                                        .padding(top = 3.dp, bottom = 2.dp)
+                                ) {
+                                    Text(
+                                        if (expandedResult) "收起返回" else "返回 · ${resultSummary(result)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        if (expandedResult) "⌄" else "›",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                AnimatedVisibility(
+                                    expandedResult,
+                                    enter = Motion.expandIn,
+                                    exit = Motion.collapseOut
+                                ) {
+                                    MarkdownView(
+                                        result.content
+                                            .removePrefix("[OK] ").removePrefix("[FAIL] ")
+                                            .removePrefix("[DENIED] ")
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
             }
         }
     }
@@ -3642,7 +3792,7 @@ private fun ToolCallsBlock(callsJson: String) {
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    val args = toolArgLines(name, fn.optString("arguments"))
+                    val args = toolArgLines(name, fn.optString("arguments")).let { compactDetail(it) }
                     if (args.isNotBlank()) {
                         Text(
                             args,
@@ -3942,6 +4092,8 @@ private fun ToolResultRow(msg: ChatMessage, onOpenFile: (String) -> Unit) {
         .removePrefix("[OK] ").removePrefix("[FAIL] ").removePrefix("[DENIED] ")
     val firstLine = body.lineSequence().firstOrNull()?.take(80) ?: ""
     val expandable = body.length > 90 || body.contains('\n')
+    // 2026-12-25 DSH 对标：失败回执给可读归因（网络超时/DNS/证书/限流…），不裸甩异常首行
+    val failureHint = toolFailureReason(msg.content)
     // 2026-11-20 降噪批：行距与 ProcessStepRow 对齐（vertical 5dp、图标后 8dp）
     Column(
         Modifier
@@ -4020,30 +4172,24 @@ private fun ToolResultRow(msg: ChatMessage, onOpenFile: (String) -> Unit) {
                 }
             }
         }
-        // v12：展开=标题行固定，全文限高内部滚动（同 ReasoningBlock 规范）
-        // 展开走 Motion.expandIn / 收起走 collapseOut：全文高度大，硬切会让下面的气泡整体跳一下
+        // 2026-12-05 用户「再高也要完整显示」：展开即完整，撤掉 420dp 限高 + 内层滚动
+        // （与过程链/思考块的展开口径统一，2026-12-25 补齐孤行遗漏）
         AnimatedVisibility(
             visible = expanded,
             enter = Motion.expandIn,
             exit = Motion.collapseOut
         ) {
-            // 2026-11-20 降噪批：展开体从裸缩进改 ChainDetail（左细竖线旁注），与过程链同款；
-            // 落位触感维持删除口径（点击的 Tap 已给过，2026-10-31「展开震动2次」）。
             ChainDetail {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                ) {
-                    Column(
-                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                    ) {
-                        // 2026-11-14 用户「表格内（和其他一些地方）md 格式没渲染」：
-                        // 工具回执正文原来是一行 `Text(body)` 纯文本——报告里的表格、粗体、
-                        // 行内公式全是原文（`**D_x(k)=0**`、`$\ln(1+\alpha)$`）。改走
-                        // MarkdownView（与助手正文同一套：表格/公式/粗体/列表）。
-                        MarkdownView(body)
+                Column(Modifier.fillMaxWidth()) {
+                    if (failureHint != null) {
+                        Text(
+                            failureHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(Modifier.height(4.dp))
                     }
+                    MarkdownView(body)
                 }
             }
         }
@@ -4176,12 +4322,12 @@ private fun ThinkingRow(callingTool: String = "", startedAt: Long = 0L) {
         ((System.currentTimeMillis() - startedAt) / 1000L).coerceAtLeast(0L)
     } else 0L
     Row(verticalAlignment = Alignment.CenterVertically) {
-        // M3E 原生形变加载指示（形状轮换+旋转），表示 AI 正在跑；尺寸对齐 HomeCards 睡眠采集同款
-        LoadingIndicator(Modifier.size(24.dp))
-        Spacer(Modifier.width(10.dp))
+        // 2026-12-25 DSH 对标：与全页活行统一 14dp 转圈尺寸（原来 thinking 24dp 独一档）
+        LoadingIndicator(Modifier.size(14.dp))
+        Spacer(Modifier.width(8.dp))
         Text(
-            if (toolNonBlank) "正在调用 ${toolLabel(callingTool)} · ${secs} 秒"
-            else "思考中",
+            if (toolNonBlank) "正在准备 ${toolLabel(callingTool)} · ${formatRunDuration(secs * 1000L)}"
+            else "正在分析请求",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -4251,6 +4397,13 @@ private fun ReasoningBlock(msg: ChatMessage) {
         }
         AnimatedVisibility(streaming && !expanded, enter = Motion.expandIn, exit = Motion.collapseOut) {
             // 限高预览 + 上下渐隐蒙版
+            // 2026-12-25 掉帧根修（B5）：流式思考每 55ms 重排**整篇** reasoning（长思考可达数万字）
+            // + 离屏蒙版 + 自动滚尾，三重叠加是思考模型掉帧主源。预览窗只有 84dp、顶部渐隐，
+            // 只渲染尾部 1200 字即可等价呈现，把每帧排版成本和离屏层尺寸钉成常量；
+            // 展开态（用户主动点开）仍完整显示全部，不丢任何信息。
+            val livePreview = if (streaming && !expanded && msg.reasoning.length > 1200) {
+                "…" + msg.reasoning.takeLast(1200)
+            } else msg.reasoning
             ChainDetail {
                 Box(
                     Modifier
@@ -4274,7 +4427,7 @@ private fun ReasoningBlock(msg: ChatMessage) {
                 ) {
                     Column(Modifier.fillMaxWidth().verticalScroll(scroll)) {
                         Text(
-                            msg.reasoning,
+                            livePreview,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -4339,24 +4492,60 @@ private fun ContextPanelSheet(sessionId: Long, onDismiss: () -> Unit, onEditCont
     suspend fun refresh() {
         val s = Graph.chat.session(sessionId) ?: return
         cursorSet = s.clearBefore > 0
-        plan = ContextEngine.assemble(sessionId, s)
-        val msgs = Graph.chat.messagesOf(sessionId)
+        // 2026-12-17 用户「上下文管理与压缩选择页面也打不开」根修：
+        // 原来 assemble + messagesOf 全量统计都跑在**主线程**（ModalBottomSheet 的
+        // LaunchedEffect = 主线程 dispatcher）——微积分◆ 条消息时，
+        // assemble 要拼完整 system + chips + 全历史并逐条估 token，主线程直接卡死，
+        // 表现为「点开就是白屏/没反应」。
+        // 修：① 整段挪到 Dispatchers.Default；② 加内存水位闸，堆紧时只显示已有数据。
+        plan = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            if (io.github.m0use001.planability.core.MemoryGuard.underPressure()) {
+                android.util.Log.w(
+                    "ContextPanel",
+                    "内存压力高，跳过本次上下文组装：${io.github.m0use001.planability.core.MemoryGuard.describe()}"
+                )
+                return@withContext null
+            }
+            runCatching { ContextEngine.assemble(sessionId, s) }.getOrNull()
+        }
+        val msgs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            runCatching { Graph.chat.messagesOf(sessionId) }.getOrDefault(emptyList())
+        }
         tokensInSum = msgs.sumOf { it.tokensIn }
         tokensOutSum = msgs.sumOf { it.tokensOut }
     }
     LaunchedEffect(sessionId) { refresh() }
 
     ModalBottomSheet(dragHandle = { io.github.m0use001.planability.ui.common.SheetDragHandleOnly() }, contentWindowInsets = { WindowInsets.navigationBars }, onDismissRequest = onDismiss, sheetState = sheetState) {
+        // 2026-12-17 用户「上下文管理与压缩选择页面也打不开」根修之二（**真机实锤**）：
+        // **内容 Column 原本没有 verticalScroll** → 个人上下文项一多（长期记忆/词汇表/
+        // 待办查询/课堂笔记/导入项/专项计划/对话历史…），内容高度超出屏幕，
+        // 末尾的「详细上下文编辑（按轮压缩）」按钮**被裁到屏幕外**——
+        // Material3 的 ModalBottomSheet **不会替内容滚动**，超长内容直接被裁。
+        // 于是用户看到面板打开了、却**怎么都够不到那个按钮**，表现为「打不开」。
+        //
+        // 真机复验（虚拟屏 1200x1800，微积分会话）：内容确实溢出（末尾「备注…」被裁半行），
+        // 但**单纯加 verticalScroll 仍然够不到**——sheet 的内容槽给的约束不产生滚动余量。
+        // 终版方案：**结构上分开**——
+        //   外层 Column（不滚）：标题 + 可滚内容区（weight 1f）+ **固定底栏按钮**。
+        // 按钮不再随内容滚动 → **无论上下文项多少，它永远在屏幕内、永远点得到**。
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.9f)
+                .navigationBarsPadding()
+                .padding(start = 20.dp, end = 20.dp, bottom = 28.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("上下文", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    // 权威口径：当前总上下文（= 下一轮会发出去的全部载荷）
-                    "当前总上下文 ≈ ${uiState.ctxTokens} tokens",
+                    // 权威口径：当前总上下文（= 下一轮会发出去的全部载荷）。
+                    // 2026-12-19 用户：缓存命中率从顶栏挪到这里（最近一轮，端点没上报就不显示）。
+                    buildString {
+                        append("当前总上下文 ≈ ${uiState.ctxTokens} tokens")
+                        if (uiState.cacheHitPct >= 0) append(" · 缓存 ${uiState.cacheHitPct}%")
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -4367,6 +4556,15 @@ private fun ContextPanelSheet(sessionId: Long, onDismiss: () -> Unit, onEditCont
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            // ↓↓↓ 可滚内容区（标题行已在上面固定）—— 2026-12-17：内容项多时必须能滚，
+            // 而**按钮独立放在下面的固定底栏**，不随内容滚 → 永远够得到。
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
             Spacer(Modifier.height(6.dp))
             val p = plan
             if (p == null) {
@@ -4396,10 +4594,43 @@ private fun ContextPanelSheet(sessionId: Long, onDismiss: () -> Unit, onEditCont
                     }
                 }
             }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "本会话累计：输入 $tokensInSum · 输出 $tokensOutSum tokens" +
+                    if (tokensInSum + tokensOutSum == 0) "（服务端未回传 usage 时按 0 计）" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            // 2026-12-24 用户：缓存命中显示加进「点上下文弹出的二级菜单」——
+            // 头部小字之外单列一行，命中率低时一眼看见（钱就是这样烧掉的）。
+            // 没上报时不写 0，如实显示「暂无数据」。
+            Text(
+                if (uiState.cacheHitPct >= 0) {
+                    "最近一轮缓存命中：${uiState.cacheHitPct}%" +
+                        if (uiState.cacheHitPct < 30) "（很低——整段历史在重复计费）" else ""
+                } else {
+                    "最近一轮缓存命中：暂无数据（端点未上报或本轮未结束）"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (uiState.cacheHitPct in 0 until 30) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                "审计：每次请求的 token 清单落盘 ai_context/，用量追加 ai_usage/usage.jsonl",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            }   // ← 可滚内容区到此结束
+            // ↓↓↓ 固定底栏：**不随内容滚动**，按钮永远在屏幕内（2026-12-17 根修）
             Spacer(Modifier.height(8.dp))
-            // v47：进入「详细上下文编辑」——按轮选择性压缩（压缩后这几轮在会话里只显示摘要）
             androidx.compose.material3.OutlinedButton(
-                onClick = { haptics.perform(HapticEngine.Kind.Tap); onEditContext() },
+                onClick = {
+                    haptics.perform(HapticEngine.Kind.Tap)
+                    // 2026-12-17 用户「详细上下文编辑还是打不开」诊断埋点：
+                    // 按钮是否真的触发、页面是否真的挂载，各打一条——真机 logcat 一看便知卡在哪。
+                    android.util.Log.i("CtxEditor", "按钮点击 → onEditContext()")
+                    onEditContext()
+                },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(Icons.Rounded.Tune, null, Modifier.size(16.dp))
@@ -4425,18 +4656,6 @@ private fun ContextPanelSheet(sessionId: Long, onDismiss: () -> Unit, onEditCont
                     enabled = !cursorSet
                 ) { Text(if (cursorSet) "已清除" else "清除") }
             }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "本会话累计：输入 $tokensInSum · 输出 $tokensOutSum tokens" +
-                    if (tokensInSum + tokensOutSum == 0) "（服务端未回传 usage 时按 0 计）" else "",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                "审计：每次请求的 token 清单落盘 ai_context/，用量追加 ai_usage/usage.jsonl",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
@@ -4678,12 +4897,20 @@ private fun InputBar(
                         modifier = Modifier.fillMaxWidth().height(20.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
-                        Text(
-                            "⚙ " + (progressText ?: ""),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(start = 6.dp)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            androidx.compose.material3.LoadingIndicator(
+                                Modifier.size(12.dp), color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                progressText.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
                 // 2026-11-01 用户：待发送的附件/图片也要被输入框「包住」——
@@ -4745,7 +4972,11 @@ private fun InputBar(
                             .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
                     ) {
                         Text(
-                            (modelName.ifBlank { "模型" }) + " · " + ThinkingLevels.label(thinking),
+                            (modelName.ifBlank { "模型" }) + " · " + ThinkingLevels.labelFor(
+                                thinking,
+                                io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+                                    .any { it.pullName == modelName }
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1
@@ -5252,44 +5483,52 @@ private fun SessionCard(
     }
 }
 
-/** 会话模型选择（v7）：按供应商分组的启用模型列表 */
+/** 会话模型选择（v7）：按供应商分组的启用模型列表 + 思考档位 chips（钉底） */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelPickerSheet(
     currentModel: String,
+    thinking: String,
+    onThinkingChange: (String) -> Unit,
     onDismiss: () -> Unit,
-    onPick: (String) -> Unit,
-    // 2026-11-01：思考强度并入同一张面板（拖动条），与模型一起选
-    thinking: String = "",
-    onSetThinking: (String) -> Unit = {}
+    onPick: (String) -> Unit
 ) {
     // 2026-11-15 用户「模型/思考面板被弄了个与其他弹出菜单明显不同的弹出动效」：
     // 上一版自绘 FixedBottomSheet（Dialog + 自定义滑入）修了抽搐，但动效/遮罩/把手都跟
-    // 其他面板不一致。终版回到 **M3 ModalBottomSheet**，只把**拖拽手势关掉**
-    // （sheetGesturesEnabled = false）——动效、遮罩、圆角、把手全部与其他面板同源，
-    // 而 anchoredDraggable 不参与，列表滚动不再与面板位移抢手势（抽搐的根被摘掉）。
-    // 关闭仍走：点遮罩 / 系统返回 / 选中模型。
+    // 其他面板不一致。终版回到 **M3 ModalBottomSheet**。
+    // 2026-12-08 用户三报（思考滑条滑不动 / 两种方式并存 / 无法下拉收回）→ 砍滑条、
+    // 恢复手势。滑条的病根是 sheetGesturesEnabled=false 拦 Slider 拖动 + 滑条与 chips
+    // 重复，**chips 形态不受此限**（clickable 不与 sheet 手势抢）。
+    // 2026-12-14 用户再报三点：①这里看不到思考强度（12-08 砍过头——顶栏「模型+思考」
+    // 入口 onOpenModelThinking 也指望这面板带档位）→ **以 chips 形态加回**，与发送
+    // 设置同款同状态源，不再是"两种方式并存"；②列表太高把把手顶到屏幕顶 → LazyColumn
+    // 限高 42% 屏高；③取消滑动收起 → sheetGesturesEnabled=false（chips 是点击，
+    // 不会再踩 12-08 滑条被拦的坑；关闭走外点/返回/选完即关）。
+    val haptics = LocalHaptics.current
+    val sheetScope = rememberCoroutineScope()
+    val sheetContext = LocalContext.current
+    val localThinking = io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+        .any { it.pullName == currentModel }
+    val listMaxHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.42f).dp
     ModalBottomSheet(contentWindowInsets = { WindowInsets.navigationBars }, 
         dragHandle = { io.github.m0use001.planability.ui.common.SheetDragHandleOnly() },
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        sheetGesturesEnabled = false
+        sheetGesturesEnabled = false,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ) {
         val state by Graph.aiProviders.state.collectAsState()
-        // 2026-11-12 用户三报「最底下思考强度汉字被遮住」终修（结构重排）：
-        // ①12:20 navigationBarsPadding 前置——无效（ModalBottomSheet 里 inset 被上游消费，
-        //   padding 返回 0，v19.14 同款教训）；②20:20 尾部显式 Spacer——能滚到但**打开时
-        //   档位行仍在折叠线以下**（20:59 真机截图实证），用户不知道要滚。
+        // 2026-11-12 底缘遮挡终修（结构重排）：①navigationBarsPadding 前置无效（ModalBottomSheet
+        // 里 inset 被上游消费，padding 返回 0）；②尾部显式 Spacer 能滚到但打开时行在折叠线以下。
         // 现在模型列表自己滚（LazyColumn weight(1f,fill=false)，项目选择 sheet 同形态），
-        // 思考强度整段**钉在底部永远可见**——不再依赖任何滚动或 inset 生效。
+        // 尾部显式导航栏 Spacer 兜底——不依赖任何滚动或 inset 生效。
         Column(
             Modifier
                 .fillMaxWidth()
                 .padding(start = 20.dp, end = 20.dp)
         ) {
-            Text("模型与思考", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("选择模型", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
-                "切换后本会话后续轮次使用新模型；思考强度决定模型是否先想再答。",
+                "切换后本会话后续轮次使用新模型",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
@@ -5304,7 +5543,9 @@ fun ModelPickerSheet(
                 )
             }
             androidx.compose.foundation.lazy.LazyColumn(
-                modifier = Modifier.weight(1f, fill = false)
+                // 12-14 限高：模型多时不再把整张 sheet 撑到顶、把手顶到屏幕沿——
+                // 列表自己滚，思考档钉底永远可见（发送设置面板 1713 行同款教训）。
+                modifier = Modifier.weight(1f, fill = false).heightIn(max = listMaxHeight)
             ) {
                 state.providers.forEach { p ->
                     val ms = state.models.filter { it.providerId == p.id && it.enabled }
@@ -5345,53 +5586,61 @@ fun ModelPickerSheet(
                     }
                 }
             }
-            // 2026-11-01：思考强度与模型同屏——拖动条（v54 起五档：关/自适应/low/high/max），
-            // 参照 Codex 的「模型列表 + 思考强度滑块」面板形态。2026-11-12 起整段钉底。
+            // 思考档（12-14 加回，chips 形态与发送设置同款同状态源）：云端五选一，
+            // 端侧收成三档。钉在滚动区外——列表再长它也永远露在底部。
             androidx.compose.material3.HorizontalDivider(Modifier.padding(top = 10.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 2.dp)
-            ) {
-                Text(
-                    "思考强度",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    ThinkingLevels.label(thinking),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-            // v54 五档：关 / 自适应 / low / high / max；旧三档的 "on" 在滑条上落位 high
-            val levels = ThinkingLevels.ALL
-            val idx = ThinkingLevels.sliderIndex(thinking).toFloat()
-            androidx.compose.material3.Slider(
-                value = idx,
-                onValueChange = { v -> onSetThinking(levels[v.toInt().coerceIn(0, levels.lastIndex)]) },
-                valueRange = 0f..(levels.lastIndex).toFloat(),
-                steps = (levels.size - 2).coerceAtLeast(0),
-                // 未选中段用中性灰：默认的 inactiveTrackColor 会跟着主题偏红，和卡片底反差突兀
-                colors = androidx.compose.material3.SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    activeTickColor = Color.Transparent,
-                    inactiveTickColor = Color.Transparent
-                ),
-                modifier = Modifier.padding(top = 4.dp)
+            Text(
+                "思考强度",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 10.dp, bottom = 8.dp)
             )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                levels.forEach { lv ->
-                    Text(
-                        ThinkingLevels.label(lv),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                (if (localThinking) {
+                    io.github.m0use001.planability.ai.local.LocalEngine.availableProfiles(currentModel).map { it.id }
+                } else ThinkingLevels.ALL).forEach { k ->
+                    val label = ThinkingLevels.labelFor(k, localThinking)
+                    val on = if (localThinking) {
+                        ThinkingLevels.sliderIndexFor(thinking, true) ==
+                            ThinkingLevels.sliderIndexFor(k, true)
+                    } else thinking == k
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (on) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainer
+                            )
+                            .clickable {
+                                haptics.perform(HapticEngine.Kind.Select)
+                                onThinkingChange(k)
+                                if (localThinking) {
+                                    io.github.m0use001.planability.ai.local.LocalProfile.of(k)?.let { profile ->
+                                        sheetScope.launch {
+                                            io.github.m0use001.planability.ai.local.LocalModelClient
+                                                .setProfile(sheetContext, profile)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (on) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
-            // 尾部仍垫 16dp + 显式导航栏高（windowInsetsBottomHeight 直读根窗口 inset，
+            // 尾部垫 16dp + 显式导航栏高（windowInsetsBottomHeight 直读根窗口 inset，
             // 不受上游消费影响）——sheet 底缘与手势条之间留白（7c1203b1 同款机制）
             Spacer(Modifier.height(16.dp))
             Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
@@ -5760,17 +6009,10 @@ internal fun toolLabel(tool: String): String = when (tool) {
     "automation_edit" -> "改自动化"
     "automation_delete" -> "删自动化"
     "automation_log" -> "查执行日志"
-    "assistant_list" -> "看智能体"
-    "assistant_create" -> "建智能体"
-    "assistant_edit" -> "改智能体"
-    "assistant_delete" -> "删智能体"
     "skill_list" -> "看技能"
     "model_switch" -> "切换模型"
     "plugin_toggle" -> "插件开关"
-    // phone_* 的中文短标签已已移入可选设备功能包
-    // （DeviceToolContribution.toolLabel，由下方 else 兜底经 DeviceFeatures 查询）。
-    "mcp_list" -> "看 MCP"
-    "mcp_connect" -> "接入 MCP"
+    // phone_* 的中文短标签随 B3 手机操控删除而移除
     "usage_report" -> "用量统计"
     "undo_last_write" -> "撤销上次改动"
     "sleep_query" -> "查睡眠"
@@ -5778,9 +6020,7 @@ internal fun toolLabel(tool: String): String = when (tool) {
     "capture_list" -> "看采集"
     // v19.11：兜底改用工具注册表里的中文说明——原来未列入映射的工具
     // （schedule_query / todo_query 等）会直接把英文名露给用户
-    else -> io.github.m0use001.planability.core.DeviceFeatures.tools?.toolLabel(tool)
-        // 设备包的私密工具短标签（phone_* 等）——开源版 tools=null 直接跳过
-        ?: io.github.m0use001.planability.ai.ptl.ToolRegistry.ALL
+    else -> io.github.m0use001.planability.ai.ptl.ToolRegistry.ALL
             .firstOrNull { it.name == tool }
             ?.cnDescription
             ?.substringBefore('，')
@@ -5862,149 +6102,6 @@ private fun CallTraceSheet(sessionId: Long, onDismiss: () -> Unit) {
     }
 }
 
-/**
- * 2026-11-20 滚动诊断浮层（debug 专属）：把一轮滚动的「固定屏幕点（距底 20%）对应的
- * 内容坐标」随时间画成折线，并标出方向翻转 / 最大回退 / 速度突跳。
- * 正常滚动应为一条单调、平滑、无红段的曲线；出现红段或翻转 = 位置被反向拽/抖动。
- */
-@Composable
-private fun ScrollTraceOverlay(
-    r: io.github.m0use001.planability.core.ScrollTrace.Result,
-    stallSnippet: String?,
-    modifier: Modifier = Modifier,
-    onDismiss: () -> Unit = {},
-) {
-    val pos = r.pos
-    val minP = pos.minOrNull() ?: 0f
-    val maxP = pos.maxOrNull() ?: 1f
-    val span = (maxP - minP).takeIf { it > 1e-4f } ?: 1f
-    val ok = r.flips == 0 && r.backPx <= 2 &&
-        (r.jumpDtMs <= 0 || r.jumpPx.toFloat() / r.jumpDtMs <= 60f)  // ≤60px/ms ≈ 6万px/s 视作正常
-    Surface(
-        // 2026-12-06 用户「追踪器不能挡我触屏输入」：点一下就消失（读数文件里也有）。
-        modifier = modifier
-            .width(310.dp)
-            .padding(10.dp)
-            .pointerInput(r) { detectTapGestures(onTap = { onDismiss() }) },
-        shape = RoundedCornerShape(10.dp),
-        color = Color.Black.copy(alpha = 0.78f),
-    ) {
-        Column(Modifier.padding(8.dp)) {
-            Text(
-                "滚动轨迹 · 距底${(r.frac * 100).toInt()}% · n=${r.n} · ${r.durMs}ms · 主导${if (r.dir >= 0) "前进" else "后退"}",
-                color = Color(0xFFD0D0D0), fontSize = 10.sp,
-            )
-            Text(
-                "逆向 ${r.flips} 帧 · 最大逆拽 ${r.backPx}px · 突跳 ${r.jumpPx}px" +
-                    "(${if (r.jumpV0.isNaN()) "—" else r.jumpV0.toInt()}→" +
-                    "${if (r.jumpV1.isNaN()) "—" else r.jumpV1.toInt()})" +
-                    "/${r.jumpDtMs}ms@${r.jumpAtMs}ms" +
-                    " [手${if (r.jumpDragged) 1 else 0} 程${if (r.jumpProg) 1 else 0} 底${if (r.jumpCf) 1 else 0}]",
-                color = if (ok) Color(0xFF6EE08A) else Color(0xFFFF6B6B), fontSize = 11.sp,
-            )
-            Text(
-                "帧 ${r.frames} · 掉帧>20ms×${r.jank20} >34ms×${r.jank40} · 最差 ${r.worstDtMs}ms@${r.worstAtMs}ms",
-                color = when {
-                    r.jank40 > 0 -> Color(0xFFFF6B6B)
-                    r.jank20 > 3 -> Color(0xFFFFB74D)
-                    else -> Color(0xFF6EE08A)
-                }, fontSize = 11.sp,
-            )
-            if (r.stallFi >= 0) {
-                Text(
-                    "卡点条目 #${r.stallFi}" + (stallSnippet?.let { " 「$it…」" } ?: ""),
-                    color = Color(0xFFFFB74D), fontSize = 10.sp,
-                )
-            }
-            if (r.worstDtMs > 0 && (r.worstFrameComposeMs > 0 || r.worstFrameMeasureMs > 0 ||
-                    r.worstFrameDrawMs > 0)
-            ) {
-                Text(
-                    "最差帧合计 组合${r.worstFrameComposeMs} 测量${r.worstFrameMeasureMs}" +
-                        "(${r.worstFrameItems}条) 绘制${r.worstFrameDrawMs}ms",
-                    color = Color(if (r.worstFrameComposeMs + r.worstFrameMeasureMs + r.worstFrameDrawMs >
-                        r.worstDtMs / 2) 0xFFFF6B6B else 0xFF9AA0A6),
-                    fontSize = 10.sp,
-                )
-            }
-            if (r.composeMs > 0) {
-                Text(
-                    "重组合 ${r.composeMs}ms len=${r.composeLen} 表${r.composeTables} 公式${r.composeMath}@${r.composeAtMs}ms",
-                    color = Color(0xFFFFB74D), fontSize = 10.sp,
-                )
-                if (r.composeParts.isNotBlank()) {
-                    Text(
-                        "分解 ${r.composeParts}",
-                        color = Color(0xFFFFB74D), fontSize = 10.sp,
-                    )
-                }
-            }
-            if (r.measureMaxMs >= 0) {
-                Text(
-                    "测量峰值 ${r.measureMaxMs}ms",
-                    color = if (r.measureMaxMs > 16) Color(0xFFFF6B6B) else Color(0xFF6EE08A),
-                    fontSize = 10.sp,
-                )
-            }
-            if (r.drawMaxMs >= 0) {
-                Text(
-                    "绘制录制峰值 ${r.drawMaxMs}ms",
-                    color = if (r.drawMaxMs > 16) Color(0xFFFF6B6B) else Color(0xFF6EE08A),
-                    fontSize = 10.sp,
-                )
-            }
-            Text(
-                "GC 阻塞 ${r.blockingGcCount}次/${r.blockingGcMs}ms · 全部 ${r.gcCount}次/${r.gcMs}ms",
-                color = if (r.blockingGcMs > 30) Color(0xFFFF6B6B)
-                else if (r.gcMs > 60) Color(0xFFFFB74D) else Color(0xFF6EE08A),
-                fontSize = 10.sp,
-            )
-            if (r.latexCount > 0 || r.latexDeferred > 0) {
-                Text(
-                    "公式 ${r.latexCount}张·最慢 ${r.latexMaxMs}ms@${r.latexAtMs}ms" +
-                        (if (r.latexDeferred > 0) " · 滚动中推迟 ${r.latexDeferred}" else ""),
-                    color = if (r.latexMaxMs > 80) Color(0xFFFFB74D) else Color(0xFF9AA0A6),
-                    fontSize = 10.sp,
-                )
-            }
-            Canvas(Modifier.fillMaxWidth().height(64.dp).padding(top = 4.dp)) {
-                val nn = r.v.size
-                if (nn >= 1) {
-                    // 2026-11-21 画**像素速度**而不是内容坐标：内容坐标的斜率被条目高矮扭曲
-                    // （短条目陡、长条目平），同速滚动也会呈现多个陡峭段，误导判读。
-                    // 速度是真正判据：一次手势应是一条平滑「上升-减速」弧；卡顿=速度掉到 0
-                    // 再跳起。跨条目边界的 NaN 按住上一值（否则每次过条目都假掉速）。
-                    val vv = FloatArray(nn)
-                    var lastV = 0f
-                    for (i in 0 until nn) {
-                        val x = r.v[i]
-                        if (!x.isNaN()) lastV = x
-                        vv[i] = lastV
-                    }
-                    val maxAbs = (vv.maxOfOrNull { kotlin.math.abs(it) } ?: 0f).coerceAtLeast(1f)
-                    val dx = if (nn > 1) size.width / (nn - 1) else size.width
-                    fun yOf(v: Float) = size.height - (kotlin.math.abs(v) / maxAbs) * size.height
-                    var py = yOf(vv[0])
-                    for (i in 1 until nn) {
-                        val y = yOf(vv[i])
-                        val along = if (r.dir >= 0) vv[i] >= 0 else vv[i] <= 0
-                        drawLine(
-                            color = if (along) Color(0xFF7FB2FF) else Color(0xFFFF4444),
-                            start = Offset(dx * (i - 1), py),
-                            end = Offset(dx * i, y),
-                            strokeWidth = 2.5f,
-                        )
-                        py = y
-                    }
-                }
-            }
-            Text(
-                "像素速度随时间（应一条平滑弧；掉到0再跳起=卡顿）",
-                color = Color(0xFF9AA0A6), fontSize = 9.sp,
-            )
-        }
-    }
-}
 
 /**
  * 选区注册器 CompositionLocal（2026-11-21）。
@@ -6090,30 +6187,25 @@ private suspend fun androidx.compose.foundation.lazy.LazyListState.settleToLates
     }
 }
 
-/** 2026-11-21 测量探针（debug）：记录单次消息条目 measure 耗时峰值，上报滚动追踪器。
- *  组合已证实 <10ms，剩余卡顿在 measure/layout——此探针直接量 `measurable.measure()`。 */
-private fun Modifier.chatItemMeasureProbe(): Modifier =
-    if (!io.github.m0use001.planability.BuildConfig.DEBUG) this
-    else layout { measurable, constraints ->
-        val t0 = android.os.SystemClock.elapsedRealtime()
-        val p = measurable.measure(constraints)
-        io.github.m0use001.planability.core.ScrollTrace.noteMeasure(
-            (android.os.SystemClock.elapsedRealtime() - t0).toInt()
-        )
-        layout(p.width, p.height) { p.place(0, 0) }
-    }
 
-/** 2026-11-21 绘制探针（debug）：记录单条消息**绘制录制**（主线程生成 display list）峰值。
- *  组合 <10ms、测量 22ms 却仍有 80ms 卡帧时，第三个嫌疑人就是绘制录制与 GC。 */
-private fun Modifier.chatItemDrawProbe(): Modifier =
-    if (!io.github.m0use001.planability.BuildConfig.DEBUG) this
-    else drawWithContent {
-        val t0 = android.os.SystemClock.elapsedRealtime()
-        drawContent()
-        io.github.m0use001.planability.core.ScrollTrace.noteDraw(
-            (android.os.SystemClock.elapsedRealtime() - t0).toInt()
-        )
-    }
+
+/**
+ * 输入栏滑块高度（像素）。纯函数，供 JVM 单测穷举边界。
+ *
+ * 口径：视口²/内容（真滚动条比例）→ 保底 24dp、封顶视口。
+ * **保底必须先钳进视口**：菜单弹起/键盘变化会把输入栏压到只剩几 px，
+ * 而保底是固定 24dp（3.5x 屏 = 84px），`coerceIn(84, 7)` 上界 < 下界
+ * 直接抛 IllegalArgumentException（2026-12-23 真机 FATAL，栈在 InputBarScrollbar）。
+ * 与 HScrollHint.thumbWidthPx 同款病灶、同款修法。
+ *
+ * @return 滑块高度 px；viewportPx <= 0 时返回 0（不作画）。
+ */
+internal fun inputBarThumbPx(viewportPx: Float, contentPx: Float, minThumbPx: Float): Float {
+    if (viewportPx <= 0f) return 0f
+    val safeMin = minThumbPx.coerceAtMost(viewportPx)
+    val safeContent = if (contentPx <= viewportPx) viewportPx else contentPx
+    return (viewportPx * viewportPx / safeContent).coerceIn(safeMin, viewportPx)
+}
 
 /**
  * 输入框的自适应竖直滚动条（2026-11-23 用户「自适应竖直滑动条」）。
@@ -6136,7 +6228,7 @@ private fun InputBarScrollbar(
         if (viewportPx <= 0f) return@BoxWithConstraints
         val contentPx = viewportPx + state.maxValue
         val minThumbPx = with(density) { 24.dp.toPx() }
-        val thumbPx = (viewportPx * viewportPx / contentPx).coerceIn(minThumbPx, viewportPx)
+        val thumbPx = inputBarThumbPx(viewportPx, contentPx, minThumbPx)
         val travelPx = (viewportPx - thumbPx).coerceAtLeast(0f)
         val frac = if (state.maxValue > 0) state.value.toFloat() / state.maxValue else 0f
         androidx.compose.foundation.layout.Box(

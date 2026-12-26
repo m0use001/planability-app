@@ -7,6 +7,7 @@ import { enabledDomains } from '../../shared/tool-domains';
 import { IPC, type AutomationInput, type SkillFile, type SkillListResult, type SkillWriteResult } from '../../shared/ipc';
 import { IPC as IPC_CHAT, EVENTS as CHAT_EVENTS, type ApprovalDecision, type ApprovalRequest, type CardActionRequest, type CardListQuery, type ChatEvent, type WorkflowInfo } from '../../shared/chat';
 import { registerPlanabilityTools, projectMemories, forgetMemory } from './ai/tools';
+import { createSharedMemoryTools, renderSharedMemoryBlock } from './ai/shared-memory';
 import { ChatAgent, type AgentEvent } from './ai/agent';
 import { RowBridge, normalizeRows, type RowCardSink } from './ai/rows';
 import { normalizeListQuery, runListQuery } from './ai/list-card';
@@ -553,6 +554,12 @@ const readWorkerSlot = (): SlotConfig => {
 		if (!hit) { throw new Error(`没有名为「${role}」的 agent（也没有对应的预置角色映射）`); }
 		return hit.id;
 	};
+	// 跨软件共享记忆：工具在 registry 建成就要注册，但项目根要等 sessionWorkspace 定义后
+	// 才能解析——用 holder 把「解析当前会话项目根」延迟到调用时。
+	const sharedRootHolder: { resolve: () => Promise<string | null> } = {
+		resolve: async () => null,
+	};
+	const sharedTools = createSharedMemoryTools(() => sharedRootHolder.resolve());
 	const registry = registerPlanabilityTools(store, undo, {
 		memLog,
 		workspaceRoot: () => readConfigFile().workspaceRoot || appDir(),
@@ -587,7 +594,7 @@ const readWorkerSlot = (): SlotConfig => {
 				list: async () => await mcp.list(),
 				setEnabled: (id, on) => void mcp.setEnabled(id, on),
 			},
-	});
+	}, sharedTools);
 	// M17 待办表 (P2): the DB is opened here (not in the kernel block below) because the todo
 	// tools must be registered onto the same registry, and the registry is built at this line.
 	const aiDb = new AiDb(path.join(dataDir, 'ai'));
@@ -657,6 +664,12 @@ const readWorkerSlot = (): SlotConfig => {
 					mirrorMarkdown(s.title, s.history), sessionId);
 			} catch { /* best-effort */ }
 		})();
+	};
+	sharedRootHolder.resolve = async () => {
+		try {
+			const w = await sessionWorkspace(sessions.active());
+			return w?.root ?? null;
+		} catch { return null; }
 	};
 	registry.setDomain('file');
 	registerFileTools(registry, sessionWorkspace, {
@@ -1390,6 +1403,12 @@ const readWorkerSlot = (): SlotConfig => {
 				console.error('[skills] load failed —', (e as Error)?.message ?? e);
 				return '';
 			}
+		},
+		sharedMemoryBlock: async () => {
+			try {
+				const root = await sharedRootHolder.resolve();
+				return root ? renderSharedMemoryBlock(root) : '';
+			} catch { return ''; }
 		},
 		settleMemories: async () => {
 			const r = await extractor(getAgent().transcriptForMemory());

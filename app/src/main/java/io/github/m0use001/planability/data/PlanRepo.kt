@@ -824,9 +824,17 @@ class PlanRepo(
         if (todo.done) {
             // 取消勾选 = 撤销那次打卡：按打卡发生的那天删（不是按今天），
             // 否则昨天打的卡今天取消，昨天的连续天数/数据记录会赖着不走。
-            val undoDay = if (todo.doneAt > 0)
-                java.time.Instant.ofEpochMilli(todo.doneAt).atZone(AppTime.zone).toLocalDate()
-            else onDate
+            // 2026-12-11 根修（用户「未设置时间的待办没法撤回」+库取证 todo115）：
+            // 打卡流水记在 **selectedDate** 名下（completeTodo(dayKey=onDate)），
+            // 而 doneAt 是**挂钟时刻**——今天在昨天的视图里打卡（未设置时间的待办
+            // 在旧日期视图补卡），doneAt=今天、流水=昨天，按 doneAt 删=删错天=撤销永远无效。
+            // 视图副本（resolveDay/completedDayView）的 date 就是被打卡那天，**优先按它删**；
+            // date 缺失才退回 doneAt/onDate 旧启发。
+            val undoDay = when {
+                todo.date > 0 -> todo.date.toLocalDate()
+                todo.doneAt > 0 -> java.time.Instant.ofEpochMilli(todo.doneAt).atZone(AppTime.zone).toLocalDate()
+                else -> onDate
+            }
             val undoKey = AppTime.dayKey(undoDay)
             if (todo.supervisionEnabled) {
                 supervisionDao.deleteCheck(todo.id, undoKey)
@@ -956,17 +964,11 @@ class PlanRepo(
      * 为什么终点要卡重复截止：已经到期的重复待办不该再往后累计缺卡，
      * 否则一个 7 月截止的待办在 10 月会显示"欠了 90 天"，全是废话。
      */
-    private fun ledgerRange(todo: Todo, firstCheck: Long?): Pair<LocalDate, LocalDate> {
-        val today = AppTime.today()
-        val start = minOf(
-            firstCheck ?: Long.MAX_VALUE,
-            if (todo.date > 0) todo.date else Long.MAX_VALUE
-        ).let { if (it == Long.MAX_VALUE) today else it.toLocalDate() }
-        val end = if (todo.repeatEnd > 0 && !todo.permanent) {
-            minOf(today, todo.repeatEnd.toLocalDate())
-        } else today
-        return start to maxOf(start, end)
-    }
+    private fun ledgerRange(todo: Todo, firstCheck: Long?): Pair<LocalDate, LocalDate> =
+        // 2026-12-14：口径提纯进 CheckinLedger.range（纯函数、有单测）。
+        // 开始日在未来且无打卡史 → start>end → build 出空账本；
+        // 以前这里 maxOf(start, end) 把终点抬回未来，凭空造出还没到的天并判 MISSED=「欠1天」。
+        CheckinLedger.range(todo, firstCheck, AppTime.today())
 
     /**
      * 逐日账本。常驻或每天重复的监督待办逐日列全；其他重复频率按**重复规则反推应完成日**

@@ -262,6 +262,23 @@ object Compaction {
      * 这里连改都不改：救援失败也只是白打一次摘要调用，历史与游标原封不动。
      * 返回 null = 拆不动 / 摘要失败，调用方把原错误**原样**抛出去（不许二次包装，B15）。
      */
+    /**
+     * 超长救援的摘要提示词（2026-12-18 抽出成常量，便于单测钉住）。
+     *
+     * 与滚动摘要同源的失真修法：**首行写【当前状态】**（当前学到哪），
+     * **数字/章节号原样照抄**（"4.4" 不能被写成 "4.5"），
+     * **不抄整段原文**（救援产物会整段塞进 system，原样抄一遍等于白花 token）。
+     */
+    internal const val RESCUE_SUMMARY_SYS_PROMPT =
+        "你是对话摘要助手。把对话历史压缩为不超过 200 字的中文要点摘要：保留关键事实、用户偏好、已做的决定、未完成事项与日期。" +
+            "未完成事项只列到这段对话结束时仍未成立的，后文已解决或已完成的不要写成未完成。" +
+            "第一行固定写【当前状态】加一句话：当前正在学/做到哪一步、最近一次确定的结论、日期。" +
+            "摘要里出现的数字、章节号、日期必须原样照抄，不得改写或近似；不要复制助手的整段原文。" +
+            "直接输出摘要正文，不要解释。"
+
+    /** 单测钩子（2026-12-18）：让 JVM 单测能直接断言救援摘要提示词。 */
+    internal fun rescueSummaryPromptForTest(): String = RESCUE_SUMMARY_SYS_PROMPT
+
     suspend fun rescueOversizedSend(
         sessionId: Long,
         cfg: io.github.m0use001.planability.data.ModelConfig,
@@ -275,16 +292,20 @@ object Compaction {
         if (older.isEmpty() || kept.isEmpty()) return null
         // 与滚动摘要同一套转录文本形状（role 标签 + 每条 600 字），救援产物与正式摘要可读性一致
         val text = older.joinToString("\n") { m ->
+            // 2026-12-18：同滚动摘要——头尾都留，别把用户最新那句纠正切掉
             when (m.role) {
-                "user" -> "用户：${m.content.take(600)}"
-                "tool" -> "工具结果：${m.content.take(600)}"
-                else -> "助手：${m.content.take(600)}"
+                "user" -> "用户：${summaryExcerpt(m.content)}"
+                "tool" -> "工具结果：${summaryExcerpt(m.content)}"
+                else -> "助手：${summaryExcerpt(m.content)}"
             }
         }
         // v40（成本优化 1.3/阶段 4）：救援调用进账本（slot="rescue"）——它恰恰是最贵的隐性调用之一。
         // 压缩槽优先（可指本机模型），失败回退调用方给的 cfg（会话主模型）。
         val primary = runCatching { AiClient.compactConfig() }.getOrDefault(cfg)
-        val sysPrompt = "你是对话摘要助手。把对话历史压缩为不超过 200 字的中文要点摘要：保留关键事实、用户偏好、已做的决定、未完成事项与日期。直接输出摘要正文，不要解释。"
+        // 与滚动摘要同一套「未完成只列到段末」硬规则（2026-12-10 ◆ 过期进度教训；
+        // 救援摘要替代被裁掉的历史，把已解决的写成未完成会误导后续所有轮次）。
+        // 守卫：SummaryPromptGuardTest。
+        val sysPrompt = RESCUE_SUMMARY_SYS_PROMPT
         val userPrompt = "新增对话：\n$text"
         var usedModel = primary.modelName
         val reply = runCatching {

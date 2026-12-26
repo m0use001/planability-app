@@ -1,6 +1,7 @@
 package io.github.m0use001.planability.ui.notes
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,6 +25,27 @@ class MarkdownMathTest {
 
     private fun textOf(text: String): String =
         splitMathSegments(text).filterIsInstance<MathSeg.Txt>().joinToString("") { it.text }
+
+    /** 2026-12-09 用户截图：`$\underline{d(积分限)}{dx}$` 被组内 CJK 拦腰切开，
+     *  数学段剩 `\underline{d(` 残壳、`限)}{dx}` 落裸文本。CJK 切点必须看深度：
+     *  组内不切，整段保持一条公式（组内 CJK 由 stripCjkLabels 剥词保平衡）。 */
+    @Test
+    fun `组内中文不切开underline残壳`() {
+        val pieces = splitInlineCjk("\\underline{d(积分限)}{dx}")
+        assertTrue("组内 CJK 被切成正文了：$pieces", pieces.none { !it.second })
+        assertEquals(
+            "整段应原样保留为一条数学：$pieces",
+            listOf("\\underline{d(积分限)}{dx" + "}" to true),
+            pieces
+        )
+    }
+
+    /** 顶层 CJK 仍照常切（不因深度守卫退化为不切） */
+    @Test
+    fun `顶层中文仍照常切开`() {
+        val pieces = splitInlineCjk("x=1\\quad 其中 \\lim_{x\\to c}f(x)=L")
+        assertTrue("顶层中文没切成正文：$pieces", pieces.any { !it.second && it.first.contains("其中") })
+    }
 
     /** ① 两公式之间的中文必须是 Txt，不能被吸进公式、更不能变成 labels */
     @Test
@@ -298,6 +320,24 @@ class MarkdownMathTest {
         // 顶层只有一个二元 +：拆出两行，括号组保持完整
         assertTrue("应拆行：\n$gathered", gathered.contains("\\begin{gathered}"))
         assertTrue("括号组被拆坏：\n$gathered", gathered.contains("(-x)^2"))
+    }
+
+    /** 2026-12-08 用户实拍：`|x+c| ≤ |x-c| + 2|c|` 被劈成 `|x`/`+c|` 等碎片——
+     *  裸绝对值 `|…|` 内的 `+/-` 被当顶层二元运算符拆（无深度防护）。 */
+    @Test
+    fun `形态_绝对值内的二元运算符不拆`() {
+        // 单个绝对值：内部 + 不是顶层拆点 → 无顶层拆点 → 不拆行
+        assertNull(splitAtTopRelations("|x+c|", allowBinaryOps = true))
+        // 两个绝对值之间的顶层 + 仍是拆点，且绝对值保持完整
+        val parts = splitAtTopRelations("|x+c| + |x-c|", allowBinaryOps = true)
+        assertEquals(listOf("|x+c|", "+ |x-c|"), parts)
+        // 用户原图的形态：拆点只在绝对值之外
+        val long = splitAtTopRelations("|x+c| + |x-c| + 2|c|", allowBinaryOps = true)
+        assertTrue("不应从绝对值中间劈开：$long", long!!.all { p ->
+            p.count { it == '|' } % 2 == 0
+        })
+        // 等号/逗号路径同口径：绝对值内的 = 不拆
+        assertNull(splitAtTopEquals("|a=b|"))
     }
 
     /** 形态②g：行首一元负号不拆（前无运算对象） */

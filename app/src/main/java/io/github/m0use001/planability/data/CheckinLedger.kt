@@ -49,10 +49,11 @@ object CheckinLedger {
         records: Map<Long, CheckinRecord> = emptyMap(),
         /** 每天的真实进度%（percentLog）。percent 习惯的「那天真相」就是它，优先于迟到信用分展示。 */
         percents: Map<Long, Int> = emptyMap(),
-        zone: ZoneId
+        zone: ZoneId,
+        /** 测试注入口：默认真实「今天」。今天及以后一律不判欠（2026-12-14 修）。 */
+        today: LocalDate = AppTime.today()
     ): List<CheckinDay> {
         if (end.isBefore(start)) return emptyList()
-        val todayKey = AppTime.dayKey(AppTime.today())
         val total = ChronoUnit.DAYS.between(start, end).toInt() + 1
         val out = ArrayList<CheckinDay>(total)
         for (i in 0 until total) {
@@ -61,9 +62,10 @@ object CheckinLedger {
             val at = checks[key]
             val rec = records[key]
             out += when {
-                // 今天还没到点就欠账是荒谬的（早上八点报"欠一天"），
-                // 今天单列 PENDING：不进缺卡、不进完成率分母，只在明细里显示"今天"
-                at == null && key == todayKey -> CheckinDay(
+                // 还没过完的日子欠账是荒谬的（早上八点报"欠一天"；12-14 再犯：
+                // 常驻待办开始日设在明天，未来那天被造进账本直接判 MISSED=「欠1天」）。
+                // 今天**及未来**一律单列 PENDING：不进缺卡、不进完成率分母。
+                at == null && !d.isBefore(today) -> CheckinDay(
                     date = key, dayNo = i + 1, state = CheckinDay.PENDING,
                     delayDays = 0, credit = 0, record = rec, percent = percents[key]
                 )
@@ -101,6 +103,25 @@ object CheckinLedger {
     fun missedCount(days: List<CheckinDay>): Int = days.count { it.state == CheckinDay.MISSED }
 
     fun lateCount(days: List<CheckinDay>): Int = days.count { it.state == CheckinDay.LATE }
+
+    /**
+     * 逐日/常驻待办的账本区间（2026-12-14 从 PlanRepo.ledgerRange 提纯成可单测的纯函数）。
+     * 起点=首次打卡日/开始日的较早者；终点=今天与重复截止的较早者。
+     *
+     * **开始日在未来且无打卡史时 start>end → build 出空账本**——绝不能在这里
+     * `maxOf(start, end)` 把终点抬回未来：那会凭空造出一个还没到的日子并判成
+     * MISSED（用户实测：常驻待办日期设到明天，今天卡片就挂「欠1天」）。
+     */
+    fun range(todo: Todo, firstCheck: Long?, today: LocalDate): Pair<LocalDate, LocalDate> {
+        val start = minOf(
+            firstCheck ?: Long.MAX_VALUE,
+            if (todo.date > 0) todo.date else Long.MAX_VALUE
+        ).let { if (it == Long.MAX_VALUE) today else it.toLocalDate() }
+        val end = if (todo.repeatEnd > 0 && !todo.permanent) {
+            minOf(today, todo.repeatEnd.toLocalDate())
+        } else today
+        return start to end
+    }
 
     /**
      * 非逐日重复待办的「应完成日」集合（dayKey）。2026-10-29 加：

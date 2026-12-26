@@ -230,9 +230,10 @@ fun FocusScreen() {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         when {
-                            phase == FocusTimerState.Phase.Idle ->
-                                if (settings.focusCountUp) "0:00" else "$selectedMin:00"
-                            else -> "${remain / 60}:${"%02d".format(remain % 60)}"
+                                            phase == FocusTimerState.Phase.Idle ->
+                                                if (settings.focusCountUp) "0:00" else "$selectedMin:00"
+                                            phase == FocusTimerState.Phase.Finished -> "🎉"
+                                            else -> "${remain / 60}:${"%02d".format(remain % 60)}"
                         },
                         // v62：环放大到 480dp 后 45sp 的字在环里只占一条缝——环 ≥400dp 时升一档
                         style = if (ringSize >= 400.dp) MaterialTheme.typography.displayLarge
@@ -255,7 +256,9 @@ fun FocusScreen() {
                                 FocusTimerState.Stage.ShortBreak -> "短休"
                                 else -> "长休"
                             }
-                            else -> "完成！休息一下 🍅"
+                                            // 2026-12-22 用户「长休完立即结束那休个什么」：完成态明确
+                                            // 显示已完成轮数 + 引导再来一轮，不是含糊的「完成！休息一下」。
+                                            else -> "已完成 ${FocusTimerState.roundsTotal} 轮专注 🎉 · 点「开始」再来一轮"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

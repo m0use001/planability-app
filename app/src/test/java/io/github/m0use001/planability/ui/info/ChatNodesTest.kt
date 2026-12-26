@@ -46,8 +46,9 @@ class ChatNodesTest {
     }
 
     @Test
-    fun `带正文的 assistant 永远不并入过程链`() {
-        // 即使它带了 toolCallsJson，正文也是回答本身，合并等于把回答藏起来
+    fun `带正文的工具轮 assistant——正文单独成条，思考与调用并入过程链`() {
+        // 2026-12-19 照抄 ZCode：正文（assistantText）单列，reasoning 与 toolCall 归组；
+        // 绝不吞正文（副本 content 仍可见、reasoning/toolCalls 清空避免重复渲染）
         val list = listOf(
             msg(1, "assistant", content = "这是回答", toolCalls = """[{"id":"c1"}]"""),
             msg(2, "tool", "[OK] x", toolCallId = "c1")
@@ -56,6 +57,28 @@ class ChatNodesTest {
         assertEquals(2, nodes.size)
         assertTrue(nodes[0] is ChatNode.Single)
         assertEquals("这是回答", (nodes[0] as ChatNode.Single).msg.content)
+        // 正文副本不带思考/调用（否则链里展开时会重复）
+        assertEquals("", (nodes[0] as ChatNode.Single).msg.toolCallsJson)
+        assertTrue("工具调用必须进过程链", nodes[1] is ChatNode.Chain)
+        assertEquals(2, (nodes[1] as ChatNode.Chain).msgs.size)
+    }
+
+    @Test
+    fun `收尾回答的思考进过程链，正文单独在链后`() {
+        val list = listOf(
+            msg(1, "user", "问"),
+            msg(2, "assistant", content = "", toolCalls = """[{"id":"c1"}]"""),
+            msg(3, "tool", "[OK] x", toolCallId = "c1"),
+            msg(4, "assistant", content = "读完了").copy(reasoning = "我想一想")
+        )
+        val nodes = buildChatNodes(list)
+        // user / Chain(2,3,4) / Single(4 正文)
+        assertEquals(3, nodes.size)
+        val chain = nodes[1] as ChatNode.Chain
+        assertTrue("收尾消息的思考必须在链里", chain.msgs.any { it.id == 4L && it.reasoning.isNotBlank() })
+        val tail = nodes[2] as ChatNode.Single
+        assertEquals("读完了", tail.msg.content)
+        assertEquals("正文副本必须清空 reasoning", "", tail.msg.reasoning)
     }
 
     @Test

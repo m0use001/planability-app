@@ -19,11 +19,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
 import io.github.m0use001.planability.ui.common.motionEnter
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -67,11 +70,13 @@ fun toolForFile(name: String): String {
 }
 
 /** v8 @勾连选择器：记忆/技能/日程/待办/笔记/智能体/插件/工具域 */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LinkPickSheet(
     onDismiss: () -> Unit,
-    onPick: (LinkedRef, String) -> Unit
+    onPick: (LinkedRef, String) -> Unit,
+    /** 2026-12-22 三修：工作台内联调用传入更小限高（输入框在页面中部，菜单太高会把它顶出屏幕）；
+     *  聊天页 Popup 用默认 320dp。列表高度按比例收缩。 */
+    maxHeight: androidx.compose.ui.unit.Dp = 320.dp,
 ) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var memories by remember { mutableStateOf<List<io.github.m0use001.planability.data.MemoryEntity>>(emptyList()) }
@@ -94,20 +99,39 @@ fun LinkPickSheet(
             }
         }
     }
-    ModalBottomSheet(contentWindowInsets = { WindowInsets.navigationBars }, 
-        dragHandle = { io.github.m0use001.planability.ui.common.SheetDragHandleOnly() },
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // 2026-12-22 二次修：调用方用**锚定 Popup**从输入框上方展开（本函数只提供卡片内容）。
+    // 整卡限高 320dp + 列表限高 260dp——上一版不限高的内联大菜单在键盘弹起时会把
+    // 输入框挤出屏幕、且无法收起（用户实拍反馈）。
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxHeight)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Column(Modifier.padding(horizontal = 18.dp)) {
-            Text("勾连到本轮对话", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "选中内容将注入本轮上下文；插件/工具域勾连会在本轮强制启用对应能力",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                "勾连到本轮对话",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
             )
-            Spacer(Modifier.height(8.dp))
-            LazyColumn(Modifier.heightIn(max = 460.dp)) {
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                Icon(
+                    Icons.Rounded.Close, "关闭",
+                    Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Text(
+            "选中内容将注入本轮上下文；插件/工具域勾连会在本轮强制启用对应能力",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(4.dp))
+        LazyColumn(Modifier.heightIn(max = maxHeight - 60.dp)) {
                 // 工具域（每组专属图标）
                 item { SectionLabel("工具域（强制启用）") }
                 items(AT_MENU_DOMAINS) { d ->
@@ -123,7 +147,10 @@ fun LinkPickSheet(
                             "extend" -> AppIcons.Link.Extend
                             else -> AppIcons.Link.DomainFallback
                         },
-                        "@域:$d", "@域:$d"
+                        // 2026-12-22 真机复验修：原来 sub 传的也是 "@域:$d"，一行出现
+                        // 两遍同样的 token（实拍「@域:schedule @域:schedule」）。记忆/技能
+                        // 的 sub 是「记忆·x」风格，这里同构写成「工具域·d」。
+                        "@域:$d", "工具域·$d"
                     ) { onPick(LinkedRef("domain", 0L, d), "@域:$d") }
                 }
                 item { SectionLabel("插件（强制启用）") }
@@ -136,7 +163,7 @@ fun LinkPickSheet(
                             "phone" -> AppIcons.Link.Phone
                             else -> AppIcons.Link.PluginFallback
                         },
-                        "@插件:$p", "@插件:$p"
+                        "@插件:$p", "插件·$p"
                     ) { onPick(LinkedRef("plugin", 0L, p), "@插件:$p") }
                 }
                 if (memories.any { it.type != "skill" }) {
@@ -177,7 +204,6 @@ fun LinkPickSheet(
                 }
                 item { Spacer(Modifier.height(30.dp)) }
             }
-        }
     }
 }
 
@@ -226,7 +252,7 @@ val SLASH_COMMANDS = listOf(
     SlashCommand("/clear", "清除此前上下文", "游标推到最后一条，下一轮只带增量"),
     SlashCommand("/model", "切换模型", "打开模型选择器"),
     // ---- v19.15 扩充（每条都对得上已有工具或已有界面，无需新后端）----
-    SlashCommand("/phone", "手机操控", "勾连手机插件（读屏/点按/滑动/开应用/填字）并预填指令"),
+    // /phone 已随 B3 手机操控删除而移除
     SlashCommand("/perm", "会话权限档位", "打开权限档位下拉（计划/确认/自动/完全访问；改动对本会话后续消息一直生效，不是只这一轮）"),
     SlashCommand("/plugins", "插件与工具域", "让 AI 列出当前启用的插件/工具域并说明如何切换"),
     SlashCommand("/undo", "撤销上次改动", "回滚上一次由 AI 执行的写入操作"),

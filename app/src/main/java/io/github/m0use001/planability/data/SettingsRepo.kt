@@ -86,6 +86,12 @@ fun contextWindowOf(modelName: String): Int {
     // 优先走 RoutabilityCatalog.MODEL_CONTEXT（1M 表，单一真源）。原来的字符串 contains
     // 猜测对 "auto" 全不命中 → 掉 32k 兜底 → 切到 auto 的瞬间同一份历史直接爆表。
     // （data 层引 ai.pool 已有先例：AiProviderEntities 装表处同款引用。）
+    // 2026-12-24：**全量模型窗口真源**（同步网关 config.json modelLimits 42 条 +
+    // 手机端扫描的新模型）——先于任何字符串猜测。老代码只查 MODEL_CONTEXT 8 条，
+    // 新 API 模型（nemotron / kimi / minimax / hy4 / inkling…）全掉 32K → 历史预算 12K
+    // → ◆ 被砍掉 1058 条且锚点记死（用户：「上下文莫名其妙给我截断」）。
+    io.github.m0use001.planability.ai.pool.RoutabilityCatalog.MODEL_WINDOWS[modelName]
+        ?.let { return it.toInt() }
     io.github.m0use001.planability.ai.pool.RoutabilityCatalog.MODEL_CONTEXT[modelName]
         ?.let { return it.toInt() }
     val m = modelName.lowercase()
@@ -98,7 +104,10 @@ fun contextWindowOf(modelName: String): Int {
         m.contains("o3") -> 200_000
         m.contains("flash") && m.contains("glm") -> 128_000
         m.contains("claude") -> 200_000
-        else -> 32_000
+        // 2026-12-24：**未知模型兜底 32K → 1M**。32K 兜底是"宁可高估占用"的旧假设，
+        // 代价却不可逆：一旦不小心切到未登记的新模型，历史预算立刻砸到 12K 下限、
+        // 砍掉上千条消息并把锚点写死，换回大模型也恢复不了。宁可少砍也不永久损历史。
+        else -> 1_000_000
     }
 }
 
@@ -177,6 +186,11 @@ data class SettingsSnapshot(
     val pomoRounds: Int = 4,
     /** 正计时模式：专注阶段不设时长，手动结束 */
     val focusCountUp: Boolean = false,
+    /**
+     * 日历/计划拖块改时间时的 5 分钟吸附（2026-12-21 用户「计划调时间改成按每 5 分钟自动吸附，
+     * 默认打开，可在更多设置关掉」）。默认开；关掉=自由 1 分钟落点（吸附 step=0）。
+     */
+    val dragSnap5Min: Boolean = true,
     val accountName: String = "我",
     val lockEnabled: Boolean = false,
     val lockPin: String = "",
@@ -310,6 +324,7 @@ class SettingsRepo(private val dao: SettingsDao) {
             pomoLongMin = all["pomo.longMin"]?.toIntOrNull() ?: 15,
             pomoRounds = all["pomo.rounds"]?.toIntOrNull() ?: 4,
             focusCountUp = all["toggle.focusCountUp"] == "1",
+            dragSnap5Min = all["toggle.dragSnap5Min"] != "0",
             chartShowValues = all["chart.values"] == "1",
             chartShowTrend = all["chart.trend"] == "1",
             chartShowLegend = all["chart.legend"] != "0",
@@ -419,6 +434,7 @@ class SettingsRepo(private val dao: SettingsDao) {
         if (old.pomoLongMin != new.pomoLongMin) putRaw("pomo.longMin", new.pomoLongMin.toString())
         if (old.pomoRounds != new.pomoRounds) putRaw("pomo.rounds", new.pomoRounds.toString())
         if (old.focusCountUp != new.focusCountUp) putRaw("toggle.focusCountUp", if (new.focusCountUp) "1" else "0")
+        if (old.dragSnap5Min != new.dragSnap5Min) putRaw("toggle.dragSnap5Min", if (new.dragSnap5Min) "1" else "0")
         if (old.chartShowValues != new.chartShowValues) putRaw("chart.values", if (new.chartShowValues) "1" else "0")
         if (old.chartShowTrend != new.chartShowTrend) putRaw("chart.trend", if (new.chartShowTrend) "1" else "0")
         if (old.chartShowLegend != new.chartShowLegend) putRaw("chart.legend", if (new.chartShowLegend) "1" else "0")

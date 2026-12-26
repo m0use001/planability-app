@@ -96,7 +96,7 @@ object ToolRegistry {
                 ToolParam("title", "string", "日程标题", required = true),
                 ToolParam("start", "string", "开始时间，如 2026-09-28 14:00 / 明天 09:00 / 今天 14:00", required = true),
                 ToolParam("end", "string", "结束时间，同上；缺省=开始+1小时"),
-                ToolParam("place", "string", "地点（可选）"),
+                ToolParam("place", "string", "地点（可选）——必须用已有地点名（plan_category_list(kind=place) 查），同名自动带坐标；别发明/缩写新地名，新地点走 plan_category_create"),
                 ToolParam("note", "string", "备注（可选）"),
                 ToolParam("priority", "string", "重要程度 high/normal/low（四象限「重要」轴），缺省 normal（影响时间轴颜色）；按实际重要程度设，别一律 high"),
                 ToolParam("urgency", "string", "紧急程度 high/normal/low（四象限「紧急」轴），不传=未设置；有明确截止/临近的事设 high，可以迟后的事设 low"),
@@ -117,7 +117,7 @@ object ToolRegistry {
                 ToolParam("title", "string", "新标题（可选）"),
                 ToolParam("start", "string", "新开始时间（可选）"),
                 ToolParam("end", "string", "新结束时间（可选）"),
-                ToolParam("place", "string", "新地点（可选）"),
+                ToolParam("place", "string", "显示地名（可选）——先用 plan_category_list(kind=place) 查已有地名，直接复用（自动带坐标）；确实没有才 plan_category_create 新建（房间/子地点挂 parent，勿新建并列顶层地点）"),
                 ToolParam("priority", "string", "新重要程度 high/normal/low（四象限「重要」轴，可选）"),
                 ToolParam("urgency", "string", "新紧急程度 high/normal/low（四象限「紧急」轴，可选；不传=不改）"),
                 ToolParam("lat", "number", "纬度（可选）"),
@@ -173,7 +173,7 @@ object ToolRegistry {
                 ToolParam("priority", "string", "重要程度 high/normal/low（四象限「重要」轴），缺省 normal；按实际重要程度设，别一律 high"),
                 ToolParam("urgency", "string", "紧急程度 high/normal/low（四象限「紧急」轴），不传=未设置；有明确截止/临近的事设 high，可以迟后的事设 low"),
                 ToolParam("note", "string", "备注（可选）"),
-                ToolParam("place", "string", "地点（可选；与已有地点同名时自动带上坐标）"),
+                ToolParam("place", "string", "地点（可选）——必须用已有地点名（plan_category_list(kind=place) 查），同名自动带坐标；别发明/缩写新地名，新地点走 plan_category_create"),
                 ToolParam("lat", "number", "地点纬度（可选）"),
                 ToolParam("lng", "number", "地点经度（可选）"),
                 ToolParam("repeat", "string", "重复规则：daily / weekly:1,3（1=周一…7=周日，可多个逗号隔开）/ biweekly:1,3（每两周）/ monthly（每月按日号）/ monthlyW:2:3（每月第2个周三）/ yearly / interval:14（每14天）。缺省不重复"),
@@ -208,7 +208,7 @@ object ToolRegistry {
                 ToolParam("priority", "string", "新重要程度 high/normal/low（四象限「重要」轴，可选）"),
                 ToolParam("urgency", "string", "新紧急程度 high/normal/low（四象限「紧急」轴，可选；不传=不改）"),
                 ToolParam("note", "string", "新备注（可选）"),
-                ToolParam("place", "string", "新地点（可选）"),
+                ToolParam("place", "string", "显示地名（可选）——先用 plan_category_list(kind=place) 查已有地名，直接复用（自动带坐标）；确实没有才 plan_category_create 新建（房间/子地点挂 parent，勿新建并列顶层地点）"),
                 ToolParam("repeat", "string", "新重复规则，语法同 todo_create；传 none 取消重复（可选）"),
                 ToolParam("repeat_until", "string", "新重复截止日，缺省=一直重复（可选）"),
                 ToolParam("percent", "integer", "新完成度 0-100（可选；不传=不改）。用户说「做了一半了/还差一点」时更新；0-99 设进度、100 = 做完了但没打卡、-1 关掉百分比。**不改变打卡状态**——要打卡用 todo_complete"),
@@ -341,7 +341,7 @@ object ToolRegistry {
                 ToolParam("title", "string", "草稿标题", required = true),
                 ToolParam("kind", "string", "todo/schedule，缺省 todo"),
                 ToolParam("timeText", "string", "原始时间描述，如「周三晚上」「明天 14:00」"),
-                ToolParam("place", "string", "地点（可选）"),
+                ToolParam("place", "string", "地点（可选）——必须用已有地点名（plan_category_list(kind=place) 查），同名自动带坐标；别发明/缩写新地名，新地点走 plan_category_create"),
                 ToolParam("extra", "string", "备注（可选）"),
                 ToolParam("confidence", "number", "你对该条信息可靠的把握 0~1（可选，缺省不标）")
             )
@@ -488,12 +488,21 @@ object ToolRegistry {
             )
         ),
         ToolDef(
-            name = "file_read_document", cnDescription = "解析应用内文档为结构化文本（docx/xlsx/pptx/ppt/pdf），支持分段读；扫描 PDF 会生成每页快照（exports/*.pages/），单页版式/公式用 file_read_image 看图",
-            whenToUse = "附件是文档且用户要内容/总结时。长文档同样按返回头的 offset 续读",
+            name = "file_read_document", cnDescription = "解析应用内文档为结构化文本（docx/xlsx/pptx/ppt/pdf），支持分段读与**按页读**（PDF）；扫描 PDF 会生成每页快照（exports/*.pages/），单页版式/公式用 file_read_image 看图",
+            whenToUse = "附件是文档且用户要内容/总结时。长文档同样按返回头的 offset 续读；**PDF 想看第几页就用 page/pageTo 指定**（只解析那几页，秒级出；不指定则整本解析，慢）",
             params = listOf(
                 ToolParam("path", "string", "file_list 返回的附件相对路径", required = true),
                 ToolParam("offset", "integer", "从第几个字符开始读（0 开始），长文档按返回头的 offset 续读"),
-                ToolParam("limit", "integer", "本次最多读多少字符（默认 8000）")
+                ToolParam("limit", "integer", "本次最多读多少字符（默认 8000）"),
+                ToolParam(
+                    "page", "integer",
+                    "**只读第几页**（1 开始，仅 PDF 有效）。用户说「第 N 页」「第 N 到 M 页」时用它——" +
+                        "只解析那几页，不用等整本解析完"
+                ),
+                ToolParam(
+                    "pageTo", "integer",
+                    "读的**结束页**（1 开始，仅 PDF 有效；与 page 一起用，如 page=10,pageTo=20 读第 10~20 页）"
+                )
             )
         ),
         ToolDef(
@@ -511,62 +520,6 @@ object ToolRegistry {
                         "建议：开头一行用 `# 标题`，正文按小节分 `## `，数据用表格而不是空格对齐。" +
                         "xlsx/csv=每行一条记录、单元格用制表符分隔",
                     required = true
-                )
-            )
-        ),
-        ToolDef(
-            name = "file_build_deck",
-            cnDescription = "生成演示文稿（.pptx）：按结构化大纲生成带版式/配色/备注的 PPT，写进 exports 目录",
-            whenToUse = "用户要做PPT/幻灯片/演示稿，或要把一份内容变成可放映的页面时",
-            risk = Risk.CONFIRM,
-            params = listOf(
-                ToolParam("filename", "string", "文件名，以 .pptx 结尾，不要带路径", required = true),
-                ToolParam(
-                    "slides", "string",
-                    "JSON 数组字符串。每项：{\"layout\":\"title|section|bullets|two_column|image|table|quote\"," +
-                        "\"title\":\"\",\"subtitle\":\"\",\"notes\":\"演讲者备注\"," +
-                        "\"blocks\":[{\"type\":\"bullets\",\"items\":[\"要点1\",\"要点2\"]}," +
-                        "{\"type\":\"para\",\"text\":\"段落\",\"bold\":false}," +
-                        "{\"type\":\"image\",\"path\":\"本地路径或http(s)图片地址\",\"caption\":\"图注\"}," +
-                        "{\"type\":\"table\",\"rows\":[[\"表头\"],[\"单元格\"]]}]}。" +
-                        "**title/subtitle/要点必须写这次演示的真实内容**，不要写" +
-                        "「演示文稿标题」「演示文稿副标题」之类占位话——那会原样出现在成品里。",
-                    required = true
-                ),
-                ToolParam(
-                    "title", "string", "演示文稿标题（用作文档属性与默认封面标题）", required = false
-                ),
-                ToolParam(
-                    "theme", "string",
-                    "可选，JSON：{\"name\":\"默认\",\"dark\":false,\"accent\":\"4F6BED\"}（accent 为 6 位十六进制）",
-                    required = false
-                )
-            )
-        ),
-        ToolDef(
-            name = "file_edit_deck",
-            cnDescription = "改已有的 .pptx：只替换指定页的内容，其余页原样保留",
-            whenToUse = "用户要修改已有 PPT 的某几页（改标题/要点/加备注），而不是重新生成一份时",
-            risk = Risk.CONFIRM,
-            params = listOf(
-                ToolParam(
-                    "path", "string",
-                    "原 pptx 的路径，如 exports/季度汇报.pptx（用 file_list 或 file_read_document 确认）。" +
-                        EXPORTS_PATH_HINT,
-                    required = true
-                ),
-                ToolParam(
-                    "slides", "string",
-                    "要改的页，JSON 数组。每项必须有 pageNo（从 1 开始，与读取时看到的页号一致，" +
-                        "改完请原样带回）以及要替换后的内容：" +
-                        "{\"pageNo\":3,\"title\":\"新标题\",\"subtitle\":\"\",\"blocks\":" +
-                        "[{\"type\":\"bullets\",\"items\":[\"要点一\",\"要点二\"]}," +
-                        "{\"type\":\"para\",\"text\":\"一段话\",\"bold\":false}],\"notes\":\"演讲者备注\"}。" +
-                        "**没列出的页不会被触碰**。",
-                    required = true
-                ),
-                ToolParam(
-                    "out", "string", "输出文件名（以 .pptx 结尾）。默认在原名后加 _改", required = false
                 )
             )
         ),
@@ -805,7 +758,7 @@ object ToolRegistry {
                 ToolParam("start", "string", "日程开始 yyyy-MM-dd HH:mm（kind=schedule 时必填）"),
                 ToolParam("end", "string", "日程结束，缺省=开始+1小时"),
                 ToolParam("due", "string", "待办截止时刻 HH:mm（kind=todo 时可选，不传=无时间待办）"),
-                ToolParam("place", "string", "地点（可选）"),
+                ToolParam("place", "string", "地点（可选）——必须用已有地点名（plan_category_list(kind=place) 查），同名自动带坐标；别发明/缩写新地名，新地点走 plan_category_create"),
                 ToolParam("priority", "string", "重要程度 high/normal/low（可选）"),
                 ToolParam("urgency", "string", "紧急程度 high/normal/low（可选）"),
                 ToolParam("repeat", "string", "重复规则，语法同 todo_create（可选）"),
@@ -828,15 +781,16 @@ object ToolRegistry {
             )
         ),
         ToolDef(
-            name = "pending_update", cnDescription = "修改一条待处理草稿的内容（标题/时间/地点/类型；草稿入库前改它）",
-            whenToUse = "用户对助理中枢里的草稿有意见时（「这条应该是下午三点」「标题改成…」「地点不对」「这条其实是日程」）。" +
+            name = "pending_update", cnDescription = "修改一条待处理草稿的内容（标题/时间/地点/类型/备注；草稿入库前改它）",
+            whenToUse = "用户对助理中枢里的草稿有意见时（「这条应该是下午三点」「标题改成…」「地点不对」「这条其实是日程」「备注改成…」）。" +
                 "id 来自 pending_query 或【待处理清单】的草稿编号；改完仍是草稿，要 pending_commit 才进时间轴",
             risk = Risk.CONFIRM,
             params = listOf(
                 ToolParam("id", "integer", "待处理草稿编号（不是待办 id）", required = true),
                 ToolParam("title", "string", "新标题（可选）"),
                 ToolParam("time", "string", "新的时间描述，如 17:10 / 周四 16:10 / 11月13日 15:00（可选；会同步成入库用的日期与时刻）"),
-                ToolParam("place", "string", "新地点（可选）"),
+                ToolParam("place", "string", "显示地名（可选）——先用 plan_category_list(kind=place) 查已有地名，直接复用（自动带坐标）；确实没有才 plan_category_create 新建（房间/子地点挂 parent，勿新建并列顶层地点）"),
+                ToolParam("note", "string", "新备注（可选；入库后成为待办/日程的备注）"),
                 ToolParam("kind", "string", "todo 或 schedule（可选，纠正草稿类型）")
             )
         ),
@@ -1060,75 +1014,33 @@ object ToolRegistry {
                 ToolParam("enabled", "boolean", "true=启用 false=停用", required = true)
             )
         ),
-        ToolDef(
-            name = "assistant_list", cnDescription = "列出智能体（内置+自定义）",
-            whenToUse = "用户问有哪些智能体/助手时"
-        ),
-        ToolDef(
-            name = "assistant_create", cnDescription = "创建自定义智能体（人格）",
-            whenToUse = "用户要新建一个有人格/专长的智能体时",
-            risk = Risk.CONFIRM,
-            params = listOf(
-                ToolParam("name", "string", "智能体名称", required = true),
-                ToolParam("systemPrompt", "string", "人格 system prompt", required = true),
-                ToolParam("emoji", "string", "图标 emoji，缺省 🤖"),
-                ToolParam("slogan", "string", "一句话介绍（可选）")
-            )
-        ),
-        ToolDef(
-            name = "assistant_edit", cnDescription = "修改智能体（内置与自定义都可改，改人格/名称/介绍）",
-            whenToUse = "用户要修改某个智能体的人设时；id 来自 assistant_list",
-            risk = Risk.CONFIRM,
-            params = listOf(
-                ToolParam("id", "integer", "智能体 id", required = true),
-                ToolParam("name", "string", "新名称（可选）"),
-                ToolParam("systemPrompt", "string", "新人格（可选）"),
-                ToolParam("emoji", "string", "新图标（可选）"),
-                ToolParam("slogan", "string", "新介绍（可选）")
-            )
-        ),
-        ToolDef(
-            name = "assistant_delete", cnDescription = "删除自定义智能体（内置的不可删）",
-            whenToUse = "用户明确要删除某个自定义智能体时",
-            risk = Risk.DANGER,
-            params = listOf(ToolParam("id", "integer", "智能体 id", required = true))
-        ),
-        ToolDef(
-            name = "mcp_list", cnDescription = "列出已配置的 MCP 服务器",
-            whenToUse = "用户问 MCP 服务器/外部工具接入情况时"
-        ),
-        ToolDef(
-            name = "mcp_connect", cnDescription = "添加或更新 MCP 服务器（Streamable HTTP 端点），保存后其工具自动注入对话",
-            whenToUse = "用户要接入一个 MCP 服务器（给出 URL）时",
-            risk = Risk.CONFIRM,
-            params = listOf(
-                ToolParam("name", "string", "服务器名称", required = true),
-                ToolParam("url", "string", "MCP 端点 URL", required = true),
-                ToolParam("headers", "string", "额外请求头 JSON，如 {\"Authorization\":\"Bearer x\"}（可选）")
-            )
-        ),
-        ToolDef(
-            name = "mcp_disconnect", cnDescription = "删除 MCP 服务器",
-            whenToUse = "用户明确要移除某个 MCP 服务器时",
-            risk = Risk.CONFIRM,
-            params = listOf(ToolParam("name", "string", "服务器名称", required = true))
-        ),
         // ---------- v12：文件库（全局与项目文件，AI 与用户共用） ----------
         // 2026-10-29：文件库根 = 「项目数据」（当前会话/已归档会话/项目记忆/项目文件 四个子目录）。
         // 裸名写入默认进「项目文件」；手机存储里用户自己的文件不在这里（要用 fs_* 工具读，只读不改）。
         ToolDef(
             name = "file_library_list", cnDescription = "列出文件库树（根=各项目的\"项目数据\"：当前会话/已归档会话/项目记忆/项目文件；含子目录相对路径/字数；二进制文件标\"二进制\"）",
-            whenToUse = "用户要查看自己的资料文件、或需要知道有哪些项目文件可引用时",
-            params = listOf(ToolParam("project", "string", "项目名，缺省=全部（含全局）"))
+            whenToUse = "用户要查看自己的资料文件、或需要知道有哪些项目文件可引用时。**必须带 query 关键词过滤**（例如 query=课件）——全量列库返回几万字会把上下文冲爆；2026-12-16 实录：模型全量列了 38 次后自己都说「文件库太长读不了文件」",
+            params = listOf(
+                ToolParam("project", "string", "项目名，缺省=全部（含全局）"),
+                ToolParam("query", "string", "按文件名/路径里的关键词过滤（大小写不敏感，如 课件/Chp7/教材）。**强烈建议总是带上**——不带就是全量目录树")
+            )
         ),
         ToolDef(
-            name = "file_library_read", cnDescription = "读取文件库中一份文件的全文，支持从指定位置分段读",
-            whenToUse = "需要引用某份资料的具体内容时。返回头写明「第 X–Y 字 / 共 N 字」；长文稿（小说稿、笔记）没读完就按头里的 offset 续读",
+            name = "file_library_read", cnDescription = "读取文件库中一份文件的全文，支持从指定位置分段读；**PDF 支持按页读**",
+            whenToUse = "需要引用某份资料的具体内容时。返回头写明「第 X–Y 字 / 共 N 字」；长文稿（小说稿、笔记）没读完就按头里的 offset 续读；**PDF 想看第几页就用 page/pageTo**（只解析那几页，秒级出）",
             params = listOf(
                 ToolParam("name", "string", "文件名或相对\"项目数据\"的路径（file_library_list 里看到的名称）", required = true),
                 ToolParam("project", "string", "项目名，缺省=全局与各项目内自动匹配"),
                 ToolParam("offset", "integer", "从第几个字符开始读（0 开始）。首次不传=0；长文件按返回头的 offset 续读"),
-                ToolParam("limit", "integer", "本次最多读多少字符（默认 8000，上限 200000）")
+                ToolParam("limit", "integer", "本次最多读多少字符（默认 8000，上限 200000）"),
+                ToolParam(
+                    "page", "integer",
+                    "**只读第几页**（1 开始，仅 PDF 有效）。用户说「第 N 页」「第 N 到 M 页」时用它"
+                ),
+                ToolParam(
+                    "pageTo", "integer",
+                    "读的**结束页**（1 开始，仅 PDF 有效；与 page 一起用）"
+                )
             )
         ),
         ToolDef(
@@ -1247,21 +1159,17 @@ object ToolRegistry {
             "automation_actions", "automation_run", "automation_pin"
         ),
         "extend" to listOf(
-            "skill_list", "plugin_toggle", "assistant_list", "assistant_create", "assistant_edit",
-            "assistant_delete", "mcp_list", "mcp_connect", "mcp_disconnect",
+            "skill_list", "plugin_toggle",
             "model_switch", "capability_toggle"
         )
     )
 
     /** 插件能力包（可装卸的新增工具；office=办公三件套）。公开内置集，[PLUGINS] 在其上叠加注册集。 */
     private val BUILTIN_PLUGINS: Map<String, List<String>> = mapOf(
-        // office 包 = 办公文件相关工具。v14.3 起 pptx 走独立的 file_build_deck：
-        // 实测（真机）office 包不列它，模型就会拿 file_export_document 顶着做，
-        // 传个 .pptx 文件名配 docx 内容，产出一个打不开的假 pptx。
-        // 所以新工具必须登记在这里，否则"写了但模型看不见"。
+        // office 包 = 办公文件相关工具（2026-12-22 用户拍板删 C2：PPT 生成
+        // file_build_deck / file_edit_deck 已下线）。
         "office" to listOf(
             "file_read_document", "file_export_document",
-            "file_build_deck", "file_edit_deck",
             "file_edit_document", "file_edit_sheet"
         ),
             "web" to listOf("web_fetch", "web_search"),

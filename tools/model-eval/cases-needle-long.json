@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "description": "M0 针测门长上下文用例（agentA，2026-12-10）。档位按**token** 标定：实测中文材料 ≈0.738 token/字（Falcon-H1 实测 32000 字 = 23612 token），故 32K/64K/128K token 档对应 43K/87K/173K 字。暗号放在材料 55% 处，答案唯一可程序验证。PC 侧 llama-server 预筛用（n_ctx 需 ≥ 140K，128K 档建议 163840），真机 GenieX 复核另跑 64K/128K 档。",
+  "default_max_tokens": 64,
+  "cases": [
+    {
+      "id": "needle_32k",
+      "category": "long-context",
+      "context": {
+        "seed": "本段为长上下文检索的中性材料，内容只涉及项目排期、会议纪要、值班交接与日常维护记录，不包含任何结论性信息。",
+        "target_chars": 43000,
+        "needle": "唯一线索：本项目的内部代号是青禾-731，登记在 2026 年第四季度的设备台账里。",
+        "question": "根据上面的材料，本项目的内部代号是什么？只回答代号。"
+      },
+      "max_tokens": 48,
+      "checks": [{"type": "contains_all", "all": ["青禾-731"]}]
+    },
+    {
+      "id": "needle_64k",
+      "category": "long-context",
+      "context": {
+        "seed": "本段为长上下文检索的中性材料，内容只涉及项目排期、会议纪要、值班交接与日常维护记录，不包含任何结论性信息。",
+        "target_chars": 87000,
+        "needle": "唯一线索：本项目的内部代号是青禾-731，登记在 2026 年第四季度的设备台账里。",
+        "question": "根据上面的材料，本项目的内部代号是什么？只回答代号。"
+      },
+      "max_tokens": 48,
+      "checks": [{"type": "contains_all", "all": ["青禾-731"]}]
+    },
+    {
+      "id": "needle_128k",
+      "category": "long-context",
+      "context": {
+        "seed": "本段为长上下文检索的中性材料，内容只涉及项目排期、会议纪要、值班交接与日常维护记录，不包含任何结论性信息。",
+        "target_chars": 173000,
+        "needle": "唯一线索：本项目的内部代号是青禾-731，登记在 2026 年第四季度的设备台账里。",
+        "question": "根据上面的材料，本项目的内部代号是什么？只回答代号。"
+      },
+      "max_tokens": 48,
+      "checks": [{"type": "contains_all", "all": ["青禾-731"]}]
+    }
+  ]
+}

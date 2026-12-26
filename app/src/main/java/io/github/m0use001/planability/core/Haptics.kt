@@ -244,12 +244,17 @@ private fun edgeHapticPair(
             }
             val grace = sc || now - lastScrollEndMs <= 150
             val suppressed = ScrollHapticSuppress.active()
-            if (e && !prevEnd && grace && !suppressed) {
+            // 2026-12-08 用户「没滑到底也莫名其妙卡住+震动」：流式跟随的**程序钳底**
+            // 每帧 scrollBy，把列表顶到 canScrollForward=false（=到底）→ atEnd 翻转 →
+            // 端点触感误震（抑制窗口只盖 600ms，长回复必然漏出来）。程序滚动不是用户
+            // 撞墙，不该震——用 ProgrammaticScroll 守卫（与「这不是用户干的」同一标记）。
+            val programmatic = ProgrammaticScroll.active()
+            if (e && !prevEnd && grace && !suppressed && !programmatic) {
                 // 到底：撞到"墙"了 —— 用最实的重档（HEAVY_CLICK）
                 android.util.Log.i("EdgeHaptic", "fired END (scrolling=$sc)")
                 haptics.perform(HapticEngine.Kind.ImpactHeavy)
             }
-            if (s && !prevStart && grace && !suppressed) {
+            if (s && !prevStart && grace && !suppressed && !programmatic) {
                 // 到顶：只是回到开头 —— 用中档（CLICK），明显比到底轻一档
                 android.util.Log.i("EdgeHaptic", "fired START (scrolling=$sc)")
                 haptics.perform(HapticEngine.Kind.ImpactLight)

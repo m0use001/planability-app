@@ -4,12 +4,11 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import io.github.m0use001.planability.ai.mcp.McpServer
-import io.github.m0use001.planability.ai.mcp.McpServerDao
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 @Database(
     entities = [
@@ -24,7 +23,7 @@ import kotlinx.coroutines.launch
         // v36：记忆后台整理进度（表是新建的，见 MIGRATION_35_36）
         MemoryProgressEntity::class,
         Assistant::class, ToolAudit::class, RagChunk::class, Project::class,
-        AiProvider::class, AiModel::class, Folder::class, Automation::class, McpServer::class,
+        AiProvider::class, AiModel::class, Folder::class, Automation::class,
         // v24：ProjectFile 不再是 Room 实体（真文件了，见 data/ProjectFileRepo.kt）
         SleepRecord::class, LabelColor::class,
         // v35：自动化执行日志（表是新建的，见 MIGRATION_31_32）
@@ -66,7 +65,8 @@ import kotlinx.coroutines.launch
     // v59：计划整合 P1——新建 plans/plan_changes；todos/schedules 加 planId；
     //      chat_sessions 加 activePlanId（见 MIGRATION_58_59）
     // v60：计划整合 P2——todos 加 habitKey（习惯身份，跨段聚合打卡统计）
-    version = 60,
+    // v61：删 MCP 客户端（2026-12-22 用户拍板删 B6）——mcp_servers 表下线（MIGRATION_60_61）
+    version = 61,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -124,7 +124,6 @@ abstract class AppDatabase : RoomDatabase() {
 
     /** v35：自动化执行日志 */
     abstract fun automationRunDao(): AutomationRunDao
-    abstract fun mcpServerDao(): McpServerDao
     // v24：ProjectFileDao 随 project_files 表一起退休（项目文件改存磁盘，见 ProjectFileRepo）
     abstract fun sleepRecordDao(): SleepRecordDao
 
@@ -166,7 +165,7 @@ object Graph {
         if (::db.isInitialized) return
         appContext = context.applicationContext
         db = Room.databaseBuilder(context, AppDatabase::class.java, "planability.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34, MIGRATION_34_35, MIGRATION_35_36, MIGRATION_36_37, MIGRATION_37_38, MIGRATION_38_39, MIGRATION_39_40, MIGRATION_40_41, MIGRATION_41_42, MIGRATION_42_43, MIGRATION_43_44, MIGRATION_44_45, MIGRATION_45_46, MIGRATION_46_47, MIGRATION_47_48, MIGRATION_48_49, MIGRATION_49_50, MIGRATION_50_51, MIGRATION_51_52, MIGRATION_52_53, MIGRATION_53_54, MIGRATION_54_55, MIGRATION_55_56, MIGRATION_56_57, MIGRATION_57_58, MIGRATION_58_59, MIGRATION_59_60)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29, MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33, MIGRATION_33_34, MIGRATION_34_35, MIGRATION_35_36, MIGRATION_36_37, MIGRATION_37_38, MIGRATION_38_39, MIGRATION_39_40, MIGRATION_40_41, MIGRATION_41_42, MIGRATION_42_43, MIGRATION_43_44, MIGRATION_44_45, MIGRATION_45_46, MIGRATION_46_47, MIGRATION_47_48, MIGRATION_48_49, MIGRATION_49_50, MIGRATION_50_51, MIGRATION_51_52, MIGRATION_52_53, MIGRATION_53_54, MIGRATION_54_55, MIGRATION_55_56, MIGRATION_56_57, MIGRATION_57_58, MIGRATION_58_59, MIGRATION_59_60, MIGRATION_60_61)
         .build()
         settings = SettingsRepo(db.settingsDao())
         plan = PlanRepo(db, dataVersion, appScope)
@@ -186,6 +185,33 @@ object Graph {
         achievements = AchievementCenter(db, appScope)
         backup = BackupManager(db)
         sleep = SleepRepo(db.sleepRecordDao(), dataVersion)
+        // 2026-12-22 前缀缓存第三修（用户第三次点名命中率；真机会话 283 实证 22 连发
+        // 只命中静态 system）：工具冻结集落盘 settings KV，**进程重启沿用**——
+        // 原来只存内存，冷启动首轮按当轮提问重路由 → tools 字节变 → 整段历史 miss。
+        // 钩子留在 ai.StickyToolSet（JVM 单测走默认 = 纯内存），这里只做 App 侧接线。
+        io.github.m0use001.planability.ai.StickyToolSet.persistHook = { sid, set ->
+            appScope.launch(Dispatchers.IO) {
+                runCatching {
+                    db.settingsDao().put(SettingKV(io.github.m0use001.planability.ai.StickyToolSet.kvKey(sid), set.joinToString(",")))
+                }
+            }
+        }
+        // 2026-12-24 换号日志接线（RoutedStream 保持纯 Kotlin 供 JVM 单测，Log 走钩子）
+        io.github.m0use001.planability.ai.pool.RoutedStream.logHook = { msg ->
+            android.util.Log.w("RoutedStream", msg)
+        }
+        io.github.m0use001.planability.ai.StickyToolSet.deleteHook = { sid ->
+            appScope.launch(Dispatchers.IO) {
+                runCatching { db.settingsDao().delete(io.github.m0use001.planability.ai.StickyToolSet.kvKey(sid)) }
+            }
+        }
+        io.github.m0use001.planability.ai.StickyToolSet.restoreHook = { sid ->
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    db.settingsDao().get(io.github.m0use001.planability.ai.StickyToolSet.kvKey(sid))
+                }
+            }.getOrNull()?.split(',')?.filter { it.isNotBlank() }?.toSet()
+        }
         appScope.launch { settings.load() }
         // 2026-11-04：单行滚期自愈——旧 bug 会把每日重复的行滚进未来（未来日期在当日视图的
         // byDate/overdueRepeating 两个查询里都不命中 → 彻底隐身）。启动时按完成流水拉回今天/明天，
@@ -204,9 +230,10 @@ object Graph {
             // v44：先把历史明文 key 封成密文，再播种/补供应商（种子入口本身也加密）
             aiProviders.migrateSecrets()
             aiProviders.seedIfNeeded(settings.snapshot.value.model, settings.snapshot.value.worker)
-            // v19.51：DeepSeek / NVIDIA NIM（key 在 local.properties，空串则跳过）
+            // 2026-12-25：聊天模型改腾讯云 TokenHub；DeepSeek 仅作云搜索/抓取/OCR 三通道 key 来源
             // 2026-11-02：+ AMD Radeon（MiMo-V2.6-Flash 免费额度；端内多账号池的主通道）
             aiProviders.ensureCatalogProviders(
+                io.github.m0use001.planability.BuildConfig.TOKENHUB_KEY,
                 io.github.m0use001.planability.BuildConfig.DEEPSEEK_KEY,
                 io.github.m0use001.planability.BuildConfig.NVIDIA_KEY,
                 io.github.m0use001.planability.BuildConfig.AMD_KEY
@@ -1224,6 +1251,16 @@ private val MIGRATION_58_59 = object : androidx.room.migration.Migration(58, 59)
 private val MIGRATION_59_60 = object : androidx.room.migration.Migration(59, 60) {
     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE `todos` ADD COLUMN `habitKey` TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+/**
+ * v60 → v61（2026-12-22）：删 MCP 客户端（用户拍板删 B6 外部工具编排）——
+ * mcp_servers 表随功能一起下线；旧数据无意义（只是服务器列表配置）。
+ */
+private val MIGRATION_60_61 = object : androidx.room.migration.Migration(60, 61) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("DROP TABLE IF EXISTS `mcp_servers`")
     }
 }
 

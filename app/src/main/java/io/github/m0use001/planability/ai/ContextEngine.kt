@@ -333,9 +333,11 @@ object ContextEngine {
                         .getOrDefault(emptyMap())
                     val todoN = pend.count { it.kind != "schedule" }
                     val srcN = pend.groupingBy { it.source }.eachCount()
-                    val head = "共 " + pend.size + " 条待审：待办 $todoN / 日程 " + (pend.size - todoN) +
+                    val head = "共 " + pend.size + " 条草稿待审（尚未入库，**不是**已存在的日程/待办）：" +
+                        "拟转待办 $todoN / 拟转日程 " + (pend.size - todoN) +
                         "；会话产生 " + (srcN["session"] ?: 0) + "、信息提取 " + (srcN["capture"] ?: 0) +
-                        "、手动 " + (srcN["manual"] ?: 0)
+                        "、手动 " + (srcN["manual"] ?: 0) +
+                        "\n回答今天的日程/待办时只引用上方「待办（今天未完成）」「日程（今天+明天）」，本清单一律按草稿对待，要入库须用户确认（pending_commit）。"
                     val body = head + "\n" + pend.take(30).joinToString("\n") { p ->
                         val kindCn = if (p.kind == "schedule") "日程" else "待办"
                         val srcCn = when (p.source) {
@@ -349,12 +351,16 @@ object ContextEngine {
                         val time = p.timeText.ifBlank { "" }
                         val sug = if (p.suggestedStart > 0)
                             " 已建议 ${AppTime.millisToTime(p.suggestedStart)}-${AppTime.millisToTime(p.suggestedEnd)}" else ""
-                        "#${p.id} [$kindCn·$srcCn$proj] ${p.title}" +
+                        // 用户 2026-12-26：草稿别标成「待办/日程」——模型会把它当今天已有待办。
+                        // 行首要读作「草稿」，类型只作「拟转」提示。
+                        "#${p.id} 草稿[$srcCn$proj]→拟转$kindCn 「${p.title}」" +
                             (if (time.isNotBlank()) " @$time" else "") + sug +
                             (if (p.place.isNotBlank()) " @${p.place}" else "")
                     } + if (pend.size > 30)
                         "\n（只列最近 30 条；翻更早的用 pending_query，支持 kind/source/limit 过滤）" else ""
                     chips += CtxItem(
+                        // 标签名保持【待处理清单】（工具失败文案与中枢人设都按此引用），
+                        // 语义纠偏在内容里：head + 每行都显式标「草稿」。
                         type = "pending", label = "待处理清单（不可关闭）",
                         tokens = estTokens(body), enabled = true, content = body
                     )
@@ -383,12 +389,30 @@ object ContextEngine {
         if (session.memoryPrompt.isNotBlank()) {
             // 强制启用：见 CHIP_TYPES 上的说明。这里不能走 chipItem()
             // （那条路会把 enabled 设成 chipEnabled("summary")）。
+            // 2026-12-18：标签里带上**摘要链认定的当前进度**（【当前状态】行）——
+            // 「模型忘记我学到4.4还是4.5」的真相就在这一行：模型只看得见摘要，
+            // 摘要说 4.4 就是 4.4。把这一行摆在面板上，用户一眼能核对。
+            val stateLine = lastSummaryStateLine(session.memoryPrompt)
+            val label = buildString {
+                // 「此前对话摘要（不可关闭）」是 ContextCompactionBoundaryTest 钉死的固定前缀
+                // （摘要 chip 不可关），后面再挂字数与当前状态。
+                append("此前对话摘要（不可关闭）")
+                append("，").append(session.memoryPrompt.length).append(" 字")
+                if (!stateLine.isNullOrBlank()) {
+                    append("｜当前：")
+                    append(stateLine.removePrefix(SUMMARY_STATE_PREFIX).trim().take(40))
+                }
+            }
             chips += CtxItem(
                 type = "summary",
-                label = "此前对话摘要（不可关闭）",
+                label = label,
                 tokens = estTokens(session.memoryPrompt),
                 enabled = true,
-                content = session.memoryPrompt
+                // 2026-12-20（◆ 实证）：摘要里可能有旧轮次模型自己编的借口——
+                // 「文件工具没挂上 / 读不了本地文件 / 我没法读」。模型读到就当事实，
+                // 之后每轮直接回复「我手上只有联网搜索」连工具都不试（自证预言）。
+                // 摘要前钉一句：旧摘要里的能力说法不代表当前，工具是否可用以本次 tools 为准。
+                content = SUMMARY_CAVEAT + session.memoryPrompt
             )
         }
         // 记忆（M2.5）：工作层索引 + 按最近用户消息检索命中
@@ -440,6 +464,9 @@ object ContextEngine {
                 c.copy(
                     persona = sanitize(c.persona, 20000),
                     styleExamples = sanitize(c.styleExamples, 12000),
+                    // 反面示例逐条清洗（外部卡不可信内容），封顶 12 条、每条 4000 字
+                    styleAntiExamples = c.styleAntiExamples.take(12)
+                        .map { sanitize(it, 4000) }.filter { it.isNotBlank() },
                     postHistory = sanitize(c.postHistory, 8000),
                     depthText = sanitize(c.depthText, 4000),
                 )
@@ -453,6 +480,13 @@ object ContextEngine {
             .append("用户上下文来自其本地数据，仅供个性化参考，不要编造其中没有的信息。")
         if (card.styleExamples.isNotBlank()) {
             sb.append("\n\n【文风示例】\n").append(card.styleExamples)
+        }
+        if (card.styleAntiExamples.isNotEmpty()) {
+            sb.append("\n\n【文风反面示例（禁止模仿）】\n")
+                .append("以下是用户明确反感的「AI 味」反面教材。写作时主动避开这些段落里的腔调、套话、句式与结构，不要照抄或模仿它们的写法：")
+            card.styleAntiExamples.forEachIndexed { i, ex ->
+                sb.append("\n").append(i + 1).append(". ").append(ex)
+            }
         }
         // 工具段 = 全局能力开关 × 卡策略（创作卡关工具循环）
         val toolsEnabledByCard = toolsEnabled && card.scaffoldTools
@@ -494,6 +528,14 @@ object ContextEngine {
                 .append("要找整篇笔记用 note_search，要读整篇项目文件用 file_library_read，找长文/模糊语义用 library_search。")
                 .append("\n内置智能体（对用户不可见）：planner=日程规划、digest=信息提纯、tutor=教学讲解、writer=写作润色。")
                 .append("需要专项视角产出时用 ask_expert 委托，拿到回答后由你整合输出，不要原样转述「智能体说」。")
+                // 2026-12-16（微积分◆ 实录）：模型全量列了 38 次文件库后说
+                // 「文件库太长读不了文件」，又两次猜文件名（Chp7 / 项目文件/Chp7.pptx），
+                // 两次都「不在文件库」——**把「不存在」曲解成「太长」**（失败契约被曲解）。
+                // 三条硬规则（放在 ask_expert 之后：不插在检索规则与「内置智能体」之间，
+                // 那段有守卫测试钉着 1200 字窗口）。
+                .append("文件库三条硬规则：①**别全量列**——file_library_list 必须带 query 关键词过滤（如 query=课件），全量树几万字会把上下文冲爆；")
+                .append("②**读之前先看清真实路径**：要读某份资料先 file_library_list(query=关键词) 拿到真实文件名，再用那个路径 file_library_read；**不要猜文件名**（猜错会得到「不在文件库」）。")
+                .append("③**如实转述失败原因**：工具报「不在文件库」= 路径/文件名不对（不是文件太长、不是读不了），按错误里给的「最接近的文件名」重读，或明确告诉用户「文件库里没有这份，我看到的是这些」——**严禁把「不存在」说成「太长/读不了」**。")
                 // 2026-11-08 网页正文硬规则：小说◆ 里模型搜到 bwiki 章节页后说
                 // 「我没有抓取网页的能力」——工具明明在（web_fetch/browser_* 均已实现且成功用过），
                 // 一部分是路由把它筛掉了（已修 ToolRouter，见 ToolVisibilityTest），另一部分是
@@ -613,14 +655,29 @@ object ContextEngine {
         if (personaText != null) {
             sb.append("\n\n【用户画像（长期）】\n").append(PERSONA_USAGE_RULES).append(personaText)
         }
-        // —— 易变尾部（每轮都可能变，放在 system 最后：保证它之前的前缀逐字节稳定，
-        // provider 前缀缓存能吃到 persona + 规则 + 组件协议 + 排版说明这一大段）——
-        // 当前时间对模型有用（日程类工具的“今天/明天”解析、提醒措辞），但不能用缓存换；
-        // 精度仍到分钟：时间在尾部，变了也只废掉 chips 之后这一小段。
-        sb.append("\n\n当前时间：${now.year}年${now.monthValue}月${now.dayOfMonth}日 $week ${now.hour}:${now.minute.toString().padStart(2, '0')}。")
-        chips.forEach { c ->
-            if (c.enabled && c.content.isNotBlank()) {
-                sb.append("\n\n【用户上下文·${c.label}】\n").append(c.content)
+        // —— 易变尾部（2026-12-16 改：**从 system 里拆出来**，不再拼在 system 末尾）——
+        //
+        // 原注释以为「时间在尾部，变了也只废掉 chips 之后这一小段」——**这是错的**。
+        // prompt 模板顺序是 **system → tools → messages**，所以 system 里的任何一个
+        // 易变字符都会把**后面全部**踢出 provider 前缀缓存：tools 块（~10K token）
+        // + 整段历史（~9K）每轮重新 prefill。
+        //
+        // 真机实测（会话 288，DeepSeek 官方）：prompt 38,338 token，
+        // `prompt_cache_hit_tokens` 只有 4,480（≈静态 system 前缀）。
+        // PC 侧缓存探针（tmp/cache-probe.py）对照实验：
+        //   静态 system 二次发 → 命中 3,200/3,425（全吃）
+        //   system 末尾带「当前时间」换时间 → 命中卡在 2,048，后面全 miss
+        //   tools 块不变 → tools 也吃缓存；tools 一变 → 其后全 miss
+        //
+        // 现在：易变尾部单独成一条 system 消息，插在**最后一条 user 之前**——
+        // 位置在 tools 与历史之后，静态前缀 [system + tools + 历史] 逐字节稳定，
+        // 缓存能吃到整段历史；易变部分只废掉最后一条 user 之前的几百 token。
+        val volatileTail = buildString {
+            append("\n\n当前时间：${now.year}年${now.monthValue}月${now.dayOfMonth}日 $week ${now.hour}:${now.minute.toString().padStart(2, '0')}。")
+            chips.forEach { c ->
+                if (c.enabled && c.content.isNotBlank()) {
+                    append("\n\n【用户上下文·${c.label}】\n").append(c.content)
+                }
             }
         }
         val system = sb.toString()
@@ -638,6 +695,10 @@ object ContextEngine {
         val rangeByLastId = rangeMarks.associateBy { it.lastCompactedMessageId }
         val emittedRangeIds = mutableSetOf<Long>()
         val afterAnchor = transcript.drop(summarizeStartIndex(transcript, session.lastSummarizedMessageId))
+        // 2026-12-18：同步记下**真正发出去的消息 id**（面板里显示"模型最早看到的是哪一条"）。
+        // 用户实报「模型忘记我学到4.4还是4.5」——那类错觉的根因是「模型看不到原文，只看到摘要」；
+        // 所以面板必须把「模型这一轮实际看到什么」摆出来，而不是只给一个 token 总数。
+        val sentIds = ArrayList<Long>()
         val fullHistory = buildList {
             for (it in afterAnchor) {
                 if (it.id in inRange) {
@@ -651,6 +712,7 @@ object ContextEngine {
                                 "", "", ""
                             )
                         )
+                        sentIds.add(mark.lastCompactedMessageId)
                     }
                     continue
                 }
@@ -661,17 +723,63 @@ object ContextEngine {
                     val copy = truncateToolResultWire(m.content)
                     add(m.copy(content = copy.text))
                 } else add(m)
+                sentIds.add(it.id)
             }
         }
         // 3c：只按"条数"截是不够的 —— 一次大文件读取/OCR 的**单个**工具结果就能占满窗口。
         // 这里按 token 预算从尾部收，并保证 tool_call 与它的 tool_result 永远同进同出。
         // v40（2.5）：预算参数化（设置 KV "ctx.historyBudget"），不再写死。
-        val history = capHistory(fullHistory, historyBudget())
+        // 2026-12-08：capHistory 从尾部按组保留，保留段首组可能是 assistant（user 前缀被裁）
+        // → 请求首条不是 user，云端 400（真机：◆「辅助学习微积分」）。裁完再净化一次。
+        // 2026-12-18：预算按**会话模型窗口**推导（1M 的 deepseek-flash → 333K，不再写死 12K）。
+        // 2026-12-23：缓存稳定砍头——头部锚定存 KV（ctx.headKeep:<sessionId>），预算内整段
+        // 保留（前缀与上一轮逐字节相同），超预算才一次砍回 75%。旧 capHistory 每轮从头上
+        // 砍到恰好 ≤ 预算，超预算会话每轮头部都变 → 前缀缓存永远断在 system 之后
+        // （真机台账：◆/283 cachedTokens 恒定 4,736/4,992，31 万 token 每轮全价重算）。
+        val winModel = session.model.ifBlank { runCatching { AiClient.config.modelName }.getOrDefault("") }
+        // 2026-12-26 端侧窗口真源：命中端侧目录用**实际生效 nCtx**（档位/覆盖）。
+        // 旧路 LFM3 等 GGUF 名在 contextWindowOf 谁都不命中 → 兜底 1M → 历史不裁 →
+        // 会话一长引擎报 Input prompt too long。
+        val modelWindow = io.github.m0use001.planability.ai.local.LocalEngine
+            .windowFor(Graph.appContext, winModel)
+            ?: io.github.m0use001.planability.data.contextWindowOf(winModel)
+        val budget = historyBudget(modelWindow)
+        val headKeepKey = "ctx.headKeep:${session.id}"
+        val headBudgetKey = "ctx.headKeepBudget:${session.id}"
+        // 2026-12-24 **锚点自愈**（用户：「就算不小心换成上下文太短的模型也不该永久截断」）：
+        // 锚点是在某个旧预算下砍出来的。两种情形说明旧锚已失效、必须清掉让历史回来：
+        //   ① 本次预算 > 上次记录的预算（换回大模型 / 窗口表补齐）；
+        //   ② 存量会话（没有 headKeepBudget 记录）的锚后段 token < 当前预算×75%
+        //      —— 当前预算下根本不会砍得这么短，必是短窗口年代留下的坏锚（◆ 类）。
+        // 预算不变、锚后段在 (75%,100%] 内则原样沿用 → 缓存逐字节稳定，零影响。
+        val prevBudget = runCatching { Graph.settings.kvGet(headBudgetKey)?.toIntOrNull() }.getOrNull()
+        val rawHeadKeepId = runCatching { Graph.settings.kvGet(headKeepKey)?.toLongOrNull() }.getOrNull()
+        val rawKeepIdx = rawHeadKeepId?.let { id -> sentIds.indexOfFirst { it == id } }
+            ?.takeIf { it >= 0 } ?: -1
+        val anchorSegTokens = if (rawKeepIdx >= 0)
+            fullHistory.drop(rawKeepIdx).sumOf { estApiMessageTokens(it) }.toLong() else null
+        val windowUpgraded = shouldClearHeadAnchor(prevBudget, budget, anchorSegTokens)
+        if (windowUpgraded && rawHeadKeepId != null) {
+            runCatching { Graph.settings.kvDelete(headKeepKey) }
+        }
+        val keepFromIdx = if (windowUpgraded) -1 else rawKeepIdx
+        var recutIdx = -1
+        val history = capHistoryStableHead(fullHistory, budget, keepFromIdx) { recutIdx = it }
+        if (recutIdx >= 0) {
+            val newHeadId = sentIds.getOrNull(recutIdx)
+            if (newHeadId != null) {
+                runCatching { Graph.settings.kvPut(headKeepKey, newHeadId.toString()) }
+            }
+        }
+        runCatching { Graph.settings.kvPut(headBudgetKey, budget.toString()) }
+        val historySafe = sanitizeApiSequence(history)
         // 与 capHistory / 摘要侧共用同一个单条估算（content + toolCallsJson + 框架开销），
         // 否则清单上的 token 与"按预算裁到哪一条"会是两套数。
-        val historyTokens = history.sumOf { estApiMessageTokens(it) }
-        val droppedMsgs = fullHistory.size - history.size
-        val systemTokens = estTokens(system)
+        val historyTokens = historySafe.sumOf { estApiMessageTokens(it) }
+        val droppedMsgs = fullHistory.size - historySafe.size
+        // 系统侧总量 = 静态 system + 易变尾部（时间 + chips）。口径与改动前一致
+        // （改动前 chips 拼在 system 里）；chips 另有明细项，属既有重复计数，不在本次动。
+        val systemTokens = estTokens(system) + estTokens(volatileTail)
 
         // v55 智能体卡：世界书（设定卡）——键触发推式注入；拉式 kb_ask 保持兜底。
         // 位置语义：desc_before/desc_after 都作为「主 system 之后、历史之前」的一条 system
@@ -682,7 +790,7 @@ object ContextEngine {
         val loreHits = runCatching {
             io.github.m0use001.planability.ai.lore.LoreEngine.activate(
                 entries = loreEntries,
-                recentTexts = history.reversed().map { it.content },
+                recentTexts = historySafe.reversed().map { it.content },
                 maxTokens = LORE_BUDGET_TOKENS,
                 defaultScanDepth = LORE_SCAN_DEPTH,
             )
@@ -702,7 +810,7 @@ object ContextEngine {
             .joinToString("\n\n") { "【设定·${it.name}】\n${loreBody(it.content)}" }
         val loreDepth = loreHits
             .filter { it.position == io.github.m0use001.planability.ai.lore.LoreEngine.POS_DEPTH }
-        var outHistory = history
+        var outHistory = historySafe
         loreDepth.forEach { h ->
             outHistory = injectAtDepth(outHistory, h.depth, h.role, "【设定·${h.name}】\n${loreBody(h.content)}")
         }
@@ -730,17 +838,31 @@ object ContextEngine {
             else emptyList()) +
             CtxItem(
                 "history",
-                if (droppedMsgs > 0) "对话历史（${history.size} 条，已截断 $droppedMsgs 条）"
-                else "对话历史（${history.size} 条）",
+                // 2026-12-18：把「模型这一轮实际看到什么」摆出来 —— 条数 + 最早一条消息 id
+                // + 被预算截断的条数。摘要之前的原文**根本不在这里**（只在会话记录里），
+                // 不说清楚，用户会以为模型「读过原文却记错了」。
+                buildString {
+                    append("对话历史（").append(historySafe.size).append(" 条")
+                    val firstSent = sentIds.firstOrNull() ?: 0L
+                    if (firstSent > 0L) append("，最早 #").append(firstSent)
+                    if (droppedMsgs > 0) append("，预算截断 ").append(droppedMsgs).append(" 条")
+                    append("）")
+                },
                 historyTokens, true, ""
             )
-        val messages = buildList {
-            add(ChatApiMessage("system", system))
+        // 易变尾部（当前时间 + 用户上下文 chips）与世界书表面段都是**逐轮变化**的，
+        // 一律放到历史之后、最后一条 user 之前（见 assembleApiMessages 的缓存说明）。
+        // 世界书表面段按最近历史触发，轮轮不同 → 同样不能待在静态前缀里。
+        val volatileBlocks = buildList {
             if (loreSurfaceText.isNotBlank()) add(ChatApiMessage("system", loreSurfaceText))
-            addAll(outHistory)
-            // 收尾禁令：历史之后、生成之前（酒馆 post_history 槽；全场权重最高的一条）
-            if (card.postHistory.isNotBlank()) add(ChatApiMessage("system", card.postHistory))
+            add(ChatApiMessage("system", volatileTail))
         }
+        val messages = assembleApiMessages(
+            system = system,
+            history = outHistory,
+            volatileBlocks = volatileBlocks,
+            postHistory = card.postHistory,
+        )
         return ContextPlan(
             items = items,
             totalTokens = items.sumOf { it.tokens },
@@ -781,14 +903,50 @@ object ContextEngine {
     internal const val MAX_HISTORY_TOKENS = 12000
 
     /**
-     * v40（成本优化 2.5，ref-cost-study §1.4）：预算参数化。
-     * 原来 12000 写死、与模型窗口无关——小窗口模型会被 capHistory 兜底裁到远超窗口，
-     * 大窗口模型又白白多裁。设置 KV `ctx.historyBudget`（缺省 = 默认值，夹在 2000..200000）。
-     * 设置面板 UI 属 B 线（已在 phone-c.md 记 assign），先通 KV。
+     * 历史预算上限（与 KV `ctx.historyBudget` 的 clamp 上限同值）。
+     *
+     * 2026-12-21：用户「对话历史 248 条、≈19 万 token、预算截断 669 条，我又不是在
+     * 用昂贵模型，不需要紧紧控制上下文」——旧天花板 200K 把 1M 窗口的 1/4（250K）
+     * 夹到 200K，19 万就触顶裁掉 669 条。提到 400K：1M 窗口走新的 1/3（333K）、
+     * 不再夹顶；仍留 2/3 窗口给 system/tools/回复，不会超窗报错。
      */
-    internal suspend fun historyBudget(): Int =
-        (Graph.settings.kvGet("ctx.historyBudget")?.trim()?.toIntOrNull() ?: MAX_HISTORY_TOKENS)
-            .coerceIn(2000, 200_000)
+    internal const val HISTORY_BUDGET_CEILING = 400_000
+
+    /**
+     * 历史预算按**会话模型窗口**推导（2026-12-18）。
+     *
+     * 旧实现把默认值写死 12000、与模型窗口无关 —— 1M 窗口的 deepseek-flash 也只给
+     * 12K 历史（用户：「我用的 1M 的 deepseek flash 为啥假定我必须自动压缩啊」），
+     * 于是每十几条消息就被滚动摘要替换掉。现在窗口的 1/3 给历史
+     * （其余留给 system/tools/chips/回复），夹在 [MAX_HISTORY_TOKENS, HISTORY_BUDGET_CEILING]：
+     * 1M → 333K，128K → 42K，32K → 12K（地板，老行为不变）。
+     * 2026-12-21 从 1/4+200K 顶放宽（用户「19 万 token 就预算截断 669 条，不需要紧控」）。
+     */
+    internal fun defaultHistoryBudget(windowTokens: Int): Int =
+        (windowTokens / 3).coerceIn(MAX_HISTORY_TOKENS, HISTORY_BUDGET_CEILING)
+
+    /**
+     * v40（成本优化 2.5，ref-cost-study §1.4）：预算参数化。
+     * 设置 KV `ctx.historyBudget` 优先（夹在 2000..[HISTORY_BUDGET_CEILING]）；
+     * 没设置时按模型窗口推导（[defaultHistoryBudget]，2026-12-18 起不再写死 12000）。
+     */
+    internal suspend fun historyBudget(windowTokens: Int): Int =
+        (Graph.settings.kvGet("ctx.historyBudget")?.trim()?.toIntOrNull()
+            ?: defaultHistoryBudget(windowTokens))
+            .coerceIn(2000, HISTORY_BUDGET_CEILING)
+
+    /**
+     * 滚动摘要阈值（token，2026-12-18）：未摘要部分超过它就压。
+     *
+     * 旧值写死 2800（还有一条「≥12 条消息就跑」的绝对触发）→ 1M 窗口模型也被频繁摘要
+     * （用户：「为啥假定我必须自动压缩」）。现在按**历史预算的 3/4** 算 ——
+     * 刚好在 capHistory 开始静默丢弃之前压；1M 窗口 → 333K 预算 → 250K 才压，
+     * 普通会话（几十 K token）永远不会触发。2800 只当地板。
+     */
+    internal fun summaryThreshold(budgetTokens: Int): Int =
+        (budgetTokens * 3 / 4).coerceAtLeast(SUMMARY_THRESHOLD_FLOOR)
+
+    internal const val SUMMARY_THRESHOLD_FLOOR = 2800
 
     /**
      * 把历史裁到默认预算内（测试与旧调用的重载）。
@@ -837,6 +995,71 @@ object ContextEngine {
         return kept.flatten()
     }
 
+    // ---------- 缓存稳定砍头（2026-12-23）----------
+
+    /**
+     * 超预算砍回后的保留比例：一次砍到预算的 75%，剩下 25% 给后续轮次慢慢长。
+     *
+     * 背景（◆/283 台账实锤）：旧 [capHistory] 每轮从头上砍到恰好 ≤ 预算——
+     * 会话一旦超预算，每轮新增几条消息就再砍几条，**每一轮请求的历史头部都不同**，
+     * provider 前缀缓存在 system 之后立刻断掉（真机：31 万 token 历史每轮全价重算，
+     * cachedTokens 永远卡在 4,736 / 4,992 ≈ system 大小，命中率 1.3%）。
+     * 修 toolsHash/时间戳都治不了这个——截断策略与缓存机制的结构性冲突。
+     *
+     * 新策略：头部锚定（首次保留的消息 id 存 KV），预算内**整段保留**；
+     * 只有超过预算才一次性砍回 75%。两次砍头之间前缀逐字节稳定，缓存吃满；
+     * 砍头轮损失一次，换之后几十轮全命中（1M 窗口：余量 83K ≈ 25+ 轮）。
+     * 请求上限不变（仍 ≤ budget），不增加超窗风险。
+     */
+    internal const val HISTORY_CUT_RESERVE_PCT = 75
+
+    /**
+     * 头部锚定的预算截断。[keepFromIdx] 是上一轮锚定消息在 [all] 里的下标（无效传 -1）；
+     * 发生砍头时通过 [onRecut] 回调新首条下标，由调用方持久化。
+     *
+     * 纯函数（无 Graph 依赖），单测直接构造多轮序列验证前缀稳定性。
+     */
+    /**
+     * 2026-12-24：判断旧头部锚点是否已经失效（该清掉让历史恢复）。纯函数，可单测。
+     *
+     * @param prevBudget 上次记录的预算（null = 存量会话没有记录）
+     * @param budget 本次预算
+     * @param anchorSegTokens 锚后段的总 token（锚无效传 null）
+     */
+    internal fun shouldClearHeadAnchor(
+        prevBudget: Int?,
+        budget: Int,
+        anchorSegTokens: Long?,
+        cutReservePct: Int = HISTORY_CUT_RESERVE_PCT,
+    ): Boolean {
+        if (prevBudget != null && budget > prevBudget) return true
+        // 存量会话无预算记录：锚后段连 75% 预算都不到，当前预算下绝不会砍这么狠
+        // → 必是短窗口年代留下的坏锚（◆ 类）
+        return anchorSegTokens != null && anchorSegTokens < budget.toLong() * cutReservePct / 100
+    }
+
+    internal fun capHistoryStableHead(
+        all: List<ChatApiMessage>,
+        budget: Int,
+        keepFromIdx: Int,
+        onRecut: (Int) -> Unit,
+    ): List<ChatApiMessage> {
+        if (all.isEmpty()) return all
+        // 锚有效时只看锚之后的段（它是 all 的后缀，recut 下标换算 all.size-kept.size 仍成立）——
+        // 锚之前的消息上一轮已发过，本轮不参与预算判定，否则总量永远超、锚定分支永远不生效
+        // （每轮都从尾部重装 → 前缀每轮变，量化砍头退化回逐轮砍头）。
+        val seg = if (keepFromIdx > 0) all.drop(keepFromIdx) else all
+        val total = seg.sumOf { estApiMessageTokens(it) }
+        if (total <= budget) return seg   // 预算内：整段保留（与上一轮逐字节相同的前缀 + 新尾部）
+        // 超预算：一次性砍回预算的 [HISTORY_CUT_RESERVE_PCT]%——分组/工具对规则
+        // 全部复用 [capHistory]（同一套代码，不另写分组），只是预算换成 75%。
+        val cutBudget = budget * HISTORY_CUT_RESERVE_PCT / 100
+        val kept = capHistory(seg, cutBudget)
+        if (kept.isEmpty()) return capHistory(seg, budget) // 单组超 75% 预算的兜底：退回旧口径
+        onRecut(all.size - kept.size)
+        return kept
+    }
+
     private fun chipItem(type: String, label: String, content: String): CtxItem =
         CtxItem(type, label, estTokens(content), chipEnabled(type), content)
 
@@ -874,7 +1097,9 @@ object ContextEngine {
                 // 不能用 sentCount+已截断（那等价于"capHistory 没裁过"），
                 // 也不能用摘要游标之后的条数（压缩成功时它等于 sentCount，会误报）。
                 val problems = Compaction.validateOnTheWire(
-                    system = plan.messages.firstOrNull { it.role == "system" }?.content ?: "",
+                    // 摘要现在随「易变尾部」一起放在历史之后（见 volatileTail 处），
+                    // 所以校验要看**整条请求里的全部 system 消息**，不能只看第一条。
+                    system = plan.messages.filter { it.role == "system" }.joinToString("\n") { it.content },
                     summary = summaryChip.content,
                     fullCount = plan.preCompactCount,
                     sentCount = sentCount
@@ -886,6 +1111,35 @@ object ContextEngine {
     }
 
     // ---------- usage 账本 ----------
+
+    /**
+     * 请求前缀分段哈希（2026-12-26）：命中率归零时，光看 toolsHash 分不清是 system 还是历史开头变了。
+     * 真机◆ 实录：删除重发后的那一轮命中 0，而上游缓存在 PC 重放里稳定——
+     * 是 App 这边请求的**开头**变了，却没有任何快照能对比。这里对「实际发出的消息序列」取两段：
+     * - sysHash：第一条 system（静态系统提示：人设 + 协议段 + 长期画像）
+     * - histHash：最后一条 user 之前的**静态历史**（含其中的工具往返）。紧贴最后一条 user
+     *   之前的连续 system 消息是易变尾部（当前时间 + 用户上下文 chips），本来就逐轮变，
+     *   不计入——否则 histHash 每轮都不同，失去区分度。
+     * 相邻两轮 sysHash 或 histHash 不同 = 对应段的字节变了 = 其后的前缀缓存全部作废。
+     * 只读，不改请求；算不出来返回 null（不写字段，保持「unknown ≠ 0」）。
+     */
+    fun prefixHashes(messages: List<ChatApiMessage>): Pair<String?, String?> = runCatching {
+        fun sha(s: String) = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(s.toByteArray()).joinToString("") { "%02x".format(it) }.take(12)
+        val sys = messages.firstOrNull { it.role == "system" }?.content?.let { sha(it) }
+        val lastUser = messages.indexOfLast { it.role == "user" }
+        var end = lastUser
+        while (end > 1 && messages[end - 1].role == "system") end--
+        val hist = if (end <= 1) null else sha(buildString {
+            for (i in 1 until end) {
+                val m = messages[i]
+                append(m.role).append('\u0001').append(m.content)
+                if (m.toolCallsJson.isNotBlank()) append('\u0001').append(m.toolCallsJson)
+                append('\u0002')
+            }
+        })
+        sys to hist
+    }.getOrNull() ?: (null to null)
 
     /**
      * 追加一行用量。v40（成本优化 1.3/1.4，ref-cost-study §2.1）：
@@ -903,7 +1157,13 @@ object ContextEngine {
         tokensOut: Int?,
         cachedTokens: Int? = null,
         /** 墙钟耗时（ms）。阶段 4：统计页要算 tok/s（PURE 有，我们之前没有）。主对话流式路径不测，缺省 null。 */
-        durationMs: Long? = null
+        durationMs: Long? = null,
+        /** 2026-12-22：本轮 tools 块内容哈希（sha256 前 12 位）。命中率崩盘的可归因台账：
+         *  相邻两轮 toolsHash 不同 = tools 字节变了 = system+tools 之后的历史全部失去前缀缓存。 */
+        toolsHash: String? = null,
+        /** 2026-12-26：请求前缀分段哈希，见 [prefixHashes]。 */
+        sysHash: String? = null,
+        histHash: String? = null
     ) =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -917,6 +1177,9 @@ object ContextEngine {
                 if (tokensOut != null) line.put("tokensOut", tokensOut)
                 if (cachedTokens != null) line.put("cachedTokens", cachedTokens)
                 if (durationMs != null && durationMs > 0) line.put("ms", durationMs)
+                if (toolsHash != null) line.put("toolsHash", toolsHash)
+                if (sysHash != null) line.put("sysHash", sysHash)
+                if (histHash != null) line.put("histHash", histHash)
                 File(dir, "usage.jsonl").appendText(line.toString() + "\n")
             }
         }

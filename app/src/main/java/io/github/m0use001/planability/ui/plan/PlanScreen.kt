@@ -270,6 +270,8 @@ fun PlanScreen() {
     // v22：勾选完成后需要手填的打卡数据（time 型不用问，仓库里已自动落库）
     var pendingCheckin by remember { mutableStateOf<PendingCheckin?>(null) }
     var editingSchedule by remember { mutableStateOf<Long?>(null) }
+    // 2026-12-11：Router 深链带进来的目标期日（搜索折叠行点进重复系列时定位到那一期）
+    var pendingEditorDate by remember { mutableStateOf<java.time.LocalDate?>(null) }
     // 所有「打开编辑器」的入口都走这两个 lambda：宽屏（Expanded）收进右栏就地编辑，
     // 其余宽度仍是原来的全屏 Dialog。集中一处，避免十几处入口各自判宽屏而漏掉某个
     // （漏掉的那一处就会在平板上一按弹出整屏窗口，把两栏盖掉）。
@@ -591,14 +593,24 @@ fun PlanScreen() {
         if (Router.pendingTodoId != null) {
             segment = 1
             openTodoEditor(Router.pendingTodoId!!)
+            // 2026-12-11：搜索折叠行点进来带目标期日——编辑器 preset 到那一期，
+            // 而不是模板锚点日（用户「点击强制跳最早一条」）。
+            pendingEditorDate = Router.pendingTodoDate.takeIf { it > 0 }?.let {
+                java.time.Instant.ofEpochMilli(it).atZone(AppTime.zone).toLocalDate()
+            }
             Router.pendingTodoId = null
+            Router.pendingTodoDate = 0L
         }
     }
     LaunchedEffect(Router.pendingScheduleId) {
         if (Router.pendingScheduleId != null) {
             segment = 0
             openScheduleEditor(Router.pendingScheduleId!!)
+            pendingEditorDate = Router.pendingScheduleDate.takeIf { it > 0 }?.let {
+                java.time.Instant.ofEpochMilli(it).atZone(AppTime.zone).toLocalDate()
+            }
             Router.pendingScheduleId = null
+            Router.pendingScheduleDate = 0L
         }
     }
 
@@ -1256,18 +1268,26 @@ fun PlanScreen() {
                 },
                 detailWidth = PlanWideLayout.DetailWidth,
                 detail = { k ->
+                    // 2026-12-20 用户报「微积分笔记待办时间保存不了」根修：
+                    // BoardDrill 的 detail 瓦片在同一组合位置复用，TodoEditScreen/ScheduleEditScreen
+                    // 内部 remember（title/time/endTime/loadedTodo/noTime…）**不带条目 key**——
+                    // 从条目 A 切到 B 时编辑器整屏沿用 A 的旧状态，只有 todoId 参数换了；
+                    // 用户改时间点保存 → buildTodo 把 A 的时间/日期连同 done/percent 一起写到 B 上，
+                    // 表现就是「时间怎么改都保存不了」。key(k) 让每条条目一份独立编辑器状态。
+                    androidx.compose.runtime.key(k) {
                     if (k.segment == 0) {
                         io.github.m0use001.planability.ui.edit.ScheduleEditScreen(
                             scheduleId = k.id,
-                            presetDate = null,
-                            onDone = { selectedSchedule = null },
+                            // 2026-12-11：深链目标期日透传（搜索折叠行→重复系列定位到那一期）
+                            presetDate = pendingEditorDate,
+                            onDone = { selectedSchedule = null; pendingEditorDate = null },
                             embedded = true
                         )
                     } else {
                         io.github.m0use001.planability.ui.edit.TodoEditScreen(
                             todoId = k.id,
-                            presetDate = null,
-                            onDone = { selectedTodo = null },
+                            presetDate = pendingEditorDate,
+                            onDone = { selectedTodo = null; pendingEditorDate = null },
                             // 打卡面板是全屏二级页：先收回纸条，退出时再按 openTodoEditor 还原
                             onOpenCheckin = { tid ->
                                 selectedTodo = null
@@ -1277,6 +1297,7 @@ fun PlanScreen() {
                             },
                             embedded = true
                         )
+                    }
                     }
                 },
                 main = { androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) { planBoard() } },
@@ -1295,18 +1316,20 @@ fun PlanScreen() {
 
     editingTodo?.let { id ->
         TodoEditScreen(
-            todoId = id, presetDate = null,
-            onDone = { editingTodo = null },
+            todoId = id, presetDate = pendingEditorDate,
+            onDone = { editingTodo = null; pendingEditorDate = null },
             // v54.5：编辑器不再内嵌打卡统计——跳面板详情（先关编辑器，回来不会叠两层）
             onOpenCheckin = { tid ->
                 editingTodo = null
+                pendingEditorDate = null
                 boardReturnToEditor = tid
                 showBoardFocus = tid
             }
         )
     }
     editingSchedule?.let { id ->
-        ScheduleEditScreen(scheduleId = id, presetDate = null, onDone = { editingSchedule = null })
+        ScheduleEditScreen(scheduleId = id, presetDate = pendingEditorDate,
+            onDone = { editingSchedule = null; pendingEditorDate = null })
     }
     pendingCheckin?.let { p ->
         CheckinCaptureDialog(

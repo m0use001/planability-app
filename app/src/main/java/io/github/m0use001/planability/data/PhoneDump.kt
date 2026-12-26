@@ -91,6 +91,20 @@ object PhoneDump {
                 // v3（计划整合 P1）：所属专项计划（0 不写，保持老客户端可读）
                 if (s.planId > 0) o.put("planId", s.planId)
                 o.put("priority", s.priority)
+                // 第二十六批（重复/提醒数据链）：日程的重复规则串与提醒
+                putIf(o, "repeatRule", s.repeatRule)
+                putIf(o, "excludedDates", s.excludedDates)
+                o.put("remindMin", s.remindMin)
+                // 第二十三批（Top9 分类地点数据链）：地点/标签字段此前没进 dump——
+                // 桌面拿到的日程没有「在哪」和标签，手机打的标签桌面永远看不见
+                putIf(o, "place", s.place)
+                if (s.lat != 0.0 || s.lng != 0.0) {
+                    o.put("lat", s.lat)
+                    o.put("lng", s.lng)
+                }
+                putIf(o, "placePoi", s.placePoi)
+                putIf(o, "labels", s.labels)
+                if (s.tagId > 0) o.put("tagId", s.tagId)
                 put(o)
             }
         })
@@ -119,6 +133,33 @@ object PhoneDump {
                 // v3（计划整合 P1/P2）：所属专项计划与习惯身份（空/0 不写）
                 if (t.planId > 0) o.put("planId", t.planId)
                 putIf(o, "habitKey", t.habitKey)
+                // 第二十三批（Top9 分类地点数据链）：同 schedules——地点/标签补进 dump
+                putIf(o, "place", t.place)
+                if (t.lat != 0.0 || t.lng != 0.0) {
+                    o.put("lat", t.lat)
+                    o.put("lng", t.lng)
+                }
+                putIf(o, "placePoi", t.placePoi)
+                putIf(o, "labels", t.labels)
+                if (t.tagId > 0) o.put("tagId", t.tagId)
+                // 第二十五批（Top10 打卡面板数据链）：候选判定/详情徽章用的监督与数据记录配置
+                if (t.supervisionEnabled) o.put("supervisionEnabled", true)
+                if (t.dataRecordEnabled) {
+                    o.put("dataRecordEnabled", true)
+                    putIf(o, "dataRecordKind", t.dataRecordKind)
+                    putIf(o, "dataRecordLabel", t.dataRecordLabel)
+                    putIf(o, "dataRecordUnit", t.dataRecordUnit)
+                    putIf(o, "dataRecordOptions", t.dataRecordOptions)
+                }
+                // 第二十六批（重复/提醒/百分比数据链）：编辑器「重复与结束/提醒/百分比」三节
+                putIf(o, "repeatType", t.repeatType)
+                putIf(o, "repeatDays", t.repeatDays)
+                if (t.repeatInterval > 0) o.put("repeatInterval", t.repeatInterval)
+                if (t.repeatEnd > 0) o.put("repeatEnd", t.repeatEnd)
+                if (t.permanent) o.put("permanent", true)
+                putIf(o, "excludedDates", t.excludedDates)
+                o.put("remindMin", t.remindMin)
+                o.put("percentDone", t.percentDone)
                 put(o)
             }
         })
@@ -279,6 +320,80 @@ object PhoneDump {
                 putIf(o, "status", p.status)
                 putIf(o, "uid", p.uid)
                 if (p.revision > 1) o.put("revision", p.revision)
+                put(o)
+            }
+        })
+
+        // ---------- 第二十三批：挂账域数据链（schemaVersion 不抬——增集合对旧消费方
+        // （Electron 按 COLLECTIONS 白名单遍历、桌面 JsonStore 按 DumpContract 遍历）都是
+        // 无害增量；两端都只认 1/2/3 的过渡期契约不动） ----------
+        // 表没有时间戳列的集合（countdowns/categories）用导出时刻当版本戳：dump 的 exportedAt
+        // 本来就每次变（Syncthing 每次都推新版），无新增幂等伤害；手机是这些数据唯一生产者、
+        // 桌面只读消费 → 导出时刻自洽（手机每次导出都新，桌面本地不编辑就不存在覆盖争议）。
+        val dumpNow = System.currentTimeMillis()
+
+        // ---------- countdowns（倒数日：桌面月历角标/倒数日页消费） ----------
+        ent.put("countdowns", JSONArray().apply {
+            db.countdownDao().allOrdered().forEach { c ->
+                val o = JSONObject()
+                o.put("id", sid(c.id))
+                o.put("createdAt", dumpNow)
+                o.put("updatedAt", dumpNow)
+                o.put("title", c.title)
+                o.put("target", c.target)
+                o.put("repeatYearly", c.repeatYearly)
+                putIf(o, "note", c.note)
+                o.put("weekday", c.weekday)
+                o.put("dayOfMonth", c.dayOfMonth)
+                put(o)
+            }
+        })
+
+        // ---------- categories（分类/地点两级模型：kind 0 标签/1 地点/2 文件夹） ----------
+        ent.put("categories", JSONArray().apply {
+            db.categoryDao().all().forEach { c ->
+                val o = JSONObject()
+                o.put("id", sid(c.id))
+                o.put("createdAt", dumpNow)
+                o.put("updatedAt", dumpNow)
+                o.put("name", c.name)
+                o.put("kind", c.kind)
+                o.put("hue", c.hue.toDouble())
+                o.put("lat", c.lat)
+                o.put("lng", c.lng)
+                putIf(o, "displayNames", c.displayNames)
+                put(o)
+            }
+        })
+
+        // ---------- checkin_records（打卡流水：todoId 用 sid 对齐桌面 todos 的 id 口径） ----------
+        ent.put("checkin_records", JSONArray().apply {
+            db.checkinDao().all().forEach { r ->
+                val o = JSONObject()
+                o.put("id", sid(r.id))
+                o.put("createdAt", r.at)
+                o.put("updatedAt", r.at)
+                o.put("todoId", sid(r.todoId))
+                o.put("date", r.date)
+                o.put("at", r.at)
+                o.put("kind", r.kind)
+                o.put("numValue", r.numValue)
+                putIf(o, "unit", r.unit)
+                putIf(o, "textValue", r.textValue)
+                putIf(o, "tags", r.tags)
+                put(o)
+            }
+        })
+
+        // ---------- achievements（成就：id=key 自然键=跨端稳定身份，记忆证据同理） ----------
+        ent.put("achievements", JSONArray().apply {
+            db.achievementDao().all().forEach { a ->
+                val o = JSONObject()
+                o.put("id", a.key)
+                o.put("createdAt", a.unlockedAt)
+                o.put("updatedAt", a.unlockedAt)
+                o.put("key", a.key)
+                o.put("unlockedAt", a.unlockedAt)
                 put(o)
             }
         })

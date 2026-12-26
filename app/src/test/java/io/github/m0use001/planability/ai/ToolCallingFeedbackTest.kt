@@ -65,9 +65,10 @@ class ToolCallingFeedbackTest {
             .findAll(engine).count()
         assertTrue("发送入口没重置 callingTool（找到 $sendSites 处，需 2 处）", sendSites == 2)
         // 三个终态：stopped / error / 正常结束
-        val stopSite = engine.contains("f.value = f.value.copy(streamingId = null, callingTool = \"\")")
-        val errorSite = engine.contains("f.value = f.value.copy(streamingId = null, callingTool = \"\", notice = errorMsg)")
-        val endSite = engine.contains("f.value = f.value.copy(streamingId = null, callingTool = \"\")")
+        // 2026-12-24 三终态统一追加 progressLine 清零（池调度进度行），锚串随之更新
+        val stopSite = engine.contains("f.value = f.value.copy(streamingId = null, callingTool = \"\", progressLine = \"\")")
+        val errorSite = engine.contains("f.value = f.value.copy(streamingId = null, callingTool = \"\", notice = errorMsg, progressLine = \"\")")
+        val endSite = engine.contains("f.value = f.value.copy(streamingId = null, callingTool = \"\", progressLine = \"\")")
         assertTrue("终态（stopped）没清零 callingTool", stopSite)
         assertTrue("终态（error）没清零 callingTool", errorSite)
         // 轮内交接：参数期结束 → 执行期（LiveToolRow 接棒）与最终回答两条路径都要清
@@ -98,15 +99,16 @@ class ToolCallingFeedbackTest {
     }
 
     @Test
-    fun `ThinkingRow 有工具名时显示正在调用与秒数，无工具名维持思考中`() {
+    fun `ThinkingRow 有工具名时显示正在准备与秒数，无工具名显示正在分析请求`() {
         val screen = source("app/src/main/java/io/github/m0use001/planability/ui/info/ChatScreen.kt")
         val row = screen.substringAfter("private fun ThinkingRow(")
             .substringBefore("\n}\n\n/**")
         assertTrue("ThinkingRow 没有 callingTool 参数", row.contains("callingTool: String"))
-        assertTrue("没渲染「正在调用」文案", row.contains("正在调用 "))
+        // 2026-12-25 DSH 对标：三态措辞「正在准备 X · 秒数」/「正在分析请求」
+        assertTrue("没渲染「正在准备」文案", row.contains("正在准备 "))
         assertTrue("没配秒数", row.contains("秒") && row.contains("System.currentTimeMillis()"))
         assertTrue("没接中文工具名映射", row.contains("toolLabel("))
-        assertTrue("无工具名时要维持「思考中」", row.contains("\"思考中\""))
+        assertTrue("无工具名时应用 DSH 的「正在分析请求」", row.contains("\"正在分析请求\""))
         // 空消息行调用点要带上行 createdAt 做秒数锚
         assertTrue(
             "ThinkingRow 调用点没传 startedAt 锚",

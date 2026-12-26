@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.m0use001.planability"
         minSdk = 36
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.4.0"
 
         ndk {
             // 本应用只跑在真机 arm64：砍掉 x86/x86_64/armeabi-v7a 的 mlkit、vosk 死重（约 58MB）
@@ -124,12 +124,15 @@ android {
             "String", "AMAP_KEY",
             "\"${localProps.getProperty("amap_key", "")}\""
         )
-        // v19.51：DeepSeek / NVIDIA NIM 两个 AI 供应商的 key。
-        // 与 amap_key 同一套路：只在 local.properties（已 .gitignore），不进仓库、不进版本历史。
-        // 没配就空串 → 播种时跳过该供应商（不报错、不留半条记录）。
+        // 2026-12-25：聊天模型改用腾讯云 TokenHub；DEEPSEEK_KEY 保留专供云搜索/抓取/OCR 三通道。
+        // 两个 key 都只在 local.properties（已 .gitignore），不进仓库、不进版本历史。
         buildConfigField(
             "String", "DEEPSEEK_KEY",
             "\"${localProps.getProperty("deepseek_key", "")}\""
+        )
+        buildConfigField(
+            "String", "TOKENHUB_KEY",
+            "\"${localProps.getProperty("tokenhub_key", "")}\""
         )
         buildConfigField(
             "String", "NVIDIA_KEY",

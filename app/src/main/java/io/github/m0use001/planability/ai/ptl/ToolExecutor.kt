@@ -255,45 +255,6 @@ object ToolExecutor {
     ): ToolExecResult {
         val started = System.currentTimeMillis()
         val readOnly = permMode == "ro"
-        // v11：MCP 动态工具路由（mcp<serverId>__<tool>），统一 CONFIRM 审批
-        val mcpRoute = if (call.name.startsWith("mcp_")) null else io.github.m0use001.planability.ai.mcp.McpBridge.parse(call.name)
-        if (mcpRoute != null) {
-            val args0 = parseArgs(call.argsJson)
-            if (call.name in sessionDeny) {
-                logUse(sessionId, call, "confirm", "denied", 0, "本会话已禁用该工具")
-                return ToolExecResult(false, "[DENIED] MCP 工具 " + call.name + " 在当前会话被用户禁用。", "已禁止 " + call.name)
-            }
-            // 计划模式（只读）：MCP 是外部工具、能力不可枚举，一律当写操作拒。
-            // 从前这里没有任何闸，而 deny 名单装不下运行期才知道的名字 —— 只读档能被 MCP 绕过。
-            if (readOnly) {
-                logUse(sessionId, call, "confirm", "denied", 0, "计划模式：拒绝外部 MCP 工具")
-                return ToolExecResult(
-                    false,
-                    "[DENIED] 当前是「计划模式」（只读）：外部 MCP 工具 " + call.name +
-                        " 无法判定只读，本会话一律拒绝。要执行请让用户切换权限档位。",
-                    "只读档拒绝 " + call.name
-                )
-            }
-            val needAsk = call.name !in alwaysAllowed(sessionId) && call.name !in sessionAllow
-            if (needAsk) {
-                val mcpDef = ToolDef(call.name, "MCP 外部工具", "", risk = Risk.CONFIRM)
-                val granted = approvalBridge?.requestApproval(sessionId, mcpDef, args0.toString()) ?: false
-                if (!granted) {
-                    logUse(sessionId, call, "confirm", "denied", 0, "用户拒绝")
-                    return ToolExecResult(false, "[DENIED] 你拒绝了「" + mcpDef.cnDescription + "」（" + call.name + "）的调用，本次操作没有执行。", "已拒绝 " + call.name)
-                }
-            }
-            val result = try {
-                ToolExecResult.ok(
-                    io.github.m0use001.planability.ai.mcp.McpBridge.call(mcpRoute.first, mcpRoute.second, call.argsJson),
-                    "MCP " + mcpRoute.second
-                )
-            } catch (e: Exception) {
-                ToolExecResult.fail("MCP 调用失败：" + (e.message ?: "未知错误"))
-            }
-            logUse(sessionId, call, "confirm", if (result.ok) "ok" else "fail", System.currentTimeMillis() - started, result.display)
-            return result
-        }
         val def = ToolRegistry.byName(call.name)
         if (def == null) {
             logUse(sessionId, call, "auto", "fail", 0, "未知工具")

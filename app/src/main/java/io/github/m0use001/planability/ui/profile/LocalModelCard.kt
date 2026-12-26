@@ -38,6 +38,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.m0use001.planability.ai.local.LocalEngine
 import io.github.m0use001.planability.ai.local.LocalModelClient
+import io.github.m0use001.planability.ai.local.LocalProfile
+import io.github.m0use001.planability.ai.local.resolveLocalProfile
 import io.github.m0use001.planability.ai.local.ModelStorage
 import io.github.m0use001.planability.core.FsGuard
 import io.github.m0use001.planability.core.HapticEngine
@@ -142,6 +144,22 @@ fun LocalModelDetail() {
                 runCatching { ModelStorage.listOnDisk(context) }.getOrDefault(emptyList())
             }
             delay(5000)
+        }
+    }
+
+    // 2026-12-08 用户两轮实拍「选择器里只有两个旧 Qwen」：选择器「本地 NPU」组读 ai_models
+    // 表，写表的「扫描模型」按钮在隐藏 provider 详情页（用户进不去）。打开本卡即同步引擎
+    // 已下载模型（幂等，见 LocalModelSync）；App 启动另有一份同步。
+    LaunchedEffect(status?.present) {
+        status?.present?.let {
+            io.github.m0use001.planability.ai.local.syncLocalModelsIntoProviderTable(it.toList())
+        }
+        // 2026-12-09：工具调用能力探针（PC 端实报小模型不支持工具调用）。开卡时探一次
+        // 当前选中模型——探到 tool_calls 才认定支持，端侧请求才带 tools。
+        runCatching {
+            io.github.m0use001.planability.ai.local.LocalEngine.probeToolCalling(
+                io.github.m0use001.planability.data.Graph.appContext
+            )
         }
     }
 
@@ -251,6 +269,15 @@ fun LocalModelDetail() {
                                         modifier = Modifier.padding(start = 6.dp)
                                     )
                                 }
+                                if (s.experimental) {
+                                    Text(
+                                        "实验",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(start = 6.dp)
+                                    )
+                                }
                                 slotRefs.forEach { ref ->
                                     Text(
                                         ref,
@@ -272,6 +299,15 @@ fun LocalModelDetail() {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            s.note?.let { note ->
+                                Text(
+                                    note,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
                                 when {
                                     downloadingThis -> "下载中…"
@@ -326,9 +362,61 @@ fun LocalModelDetail() {
                 }
             }
 
+            val currentSpec = LocalEngine.specFor(selected)
+            var profileChoice by remember {
+                mutableStateOf(LocalEngine.currentProfile(context, currentSpec))
+            }
+            LaunchedEffect(selected) {
+                profileChoice = LocalEngine.currentProfile(context, currentSpec)
+            }
+            Text(
+                "端侧档位：${profileChoice?.id ?: "自定义 nCtx"}（当前模型）",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold
+            )
+            LocalEngine.availableProfiles(selected).forEach { profile ->
+                val resolved = resolveLocalProfile(currentSpec, profile)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            haptics.perform(HapticEngine.Kind.Select)
+                            profileChoice = profile
+                            scope.launch {
+                                LocalModelClient.setProfile(context, profile)
+                                delay(300)
+                                status = if (enabled) LocalModelClient.status() else null
+                            }
+                        }
+                        .padding(vertical = 4.dp)
+                ) {
+                    androidx.compose.material3.RadioButton(
+                        selected = profileChoice == profile,
+                        onClick = null
+                    )
+                    Text(profile.id, style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f))
+                    Text(
+                        "思考${if (resolved.thinking) "开" else "关"} · " +
+                            "${resolved.contextTokens / 1024}K",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Text(
+                "Non-reasoning 用模型推荐上下文；其余档均开启思考。未验证/不支持的档位不开放，不做静默降级。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             Text(
                 "引擎单实例：一次只加载一个模型，切换后点下载即可。把某个模型设为 worker / 压缩槽即自动使用；" +
-                    "主对话不切（仍走云端）。模型存应用私有目录，可随时删除。",
+                    "主对话不切（仍走云端）。模型存应用私有目录，可随时删除。\n" +
+                    "2026-12 新增 LFM3 / Spark-X2.6 / MiniCPM5 档：下载走 ModelScope；" +
+                    "若当前 GenieX 内置 llama.cpp 不识别新架构，下载会成功但首次加载报错，先用评测框架验证再启用。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

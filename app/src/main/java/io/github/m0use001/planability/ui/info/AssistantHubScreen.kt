@@ -844,10 +844,25 @@ fun HubReviewScreen(
                             putLv("priority", impSel)
                             putLv("urgency", urgSel)
                             if (labelText.trim().isNotBlank()) np.put("labels", labelText.trim()) else np.remove("labels")
+                            // 2026-12-26：编辑时间后必须同步写 payload 与 suggestedStart/End，
+                            // 否则审核页点 ✓ 走 PendingImporter.commit 时日程报「需要开始时间」、
+                            // 待办丢掉用户刚改的日期（timeText 仅供展示，入库只认 payload/suggestedStart）。
+                            val (start, end) = io.github.m0use001.planability.core.CaptureTimeHints.parse(timeText)
+                            if (start > 0L) {
+                                if (kind == "schedule") {
+                                    np.put("start", start.toString())
+                                    if (end > start) np.put("end", end.toString()) else np.remove("end")
+                                } else {
+                                    np.put("date", start.toString())
+                                    if (end > start) np.put("due", end.toString()) else np.remove("due")
+                                }
+                            }
                             Graph.info.updatePending(
                                 item.copy(
                                     title = title.trim(), timeText = timeText.trim(),
-                                    place = place.trim(), kind = kind, payload = np.toString()
+                                    place = place.trim(), kind = kind,
+                                    suggestedStart = start, suggestedEnd = end,
+                                    payload = np.toString()
                                 )
                             )
                         }
@@ -1182,7 +1197,8 @@ private fun PendingHubCard(
             if (item.suggestedStart > 0) {
                 Spacer(Modifier.height(5.dp))
                 Text(
-                    "建议 " + AppTime.millisToTime(item.suggestedStart) + "-" + AppTime.millisToTime(item.suggestedEnd),
+                    "建议 " + AppTime.millisToTime(item.suggestedStart) +
+                        if (item.suggestedEnd > item.suggestedStart) "-" + AppTime.millisToTime(item.suggestedEnd) else "",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.tertiary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,

@@ -29,4 +29,10 @@ include(":app")
 include(":shared")
 // 阶段 0（度量）：性能 benchmark 模块。不是产品代码，assembleDebug 不受影响。
 include(":macrobenchmark")
+// Phase 5 桌面 Compose 重写**内核层**（pc-a 归属）：数据/能力/编排/上下文/模型/MCP。
+// 纯 JVM 模块（Kotlin JVM + Room KSP + sqlite-bundled）；壳层与 UI 在 :desktop-app（pc-b）。
+include(":desktop-core")
+// Phase 5 桌面 Compose 重写**壳层 + UI**（pc-b 归属）：六项桌面能力、宽屏件、17 页迁移。
+// 消费 :desktop-core（数据/工具/编排）与 :shared（ToolDefs/DumpContract）。
+include(":desktop-app")
  

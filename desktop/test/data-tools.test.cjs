@@ -27,7 +27,7 @@ const dir = path.join(os.tmpdir(), 'planability-data-tools-' + process.pid + '-'
 fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(dir, 'memories.json'), JSON.stringify([
 	{ id: 'm1', name: '语言偏好', description: '回答语言', body: '以后回答都用中文，不要用英文和表格', type: 'feedback', updatedAt: 3000 },
-	{ id: 'm2', name: '考试信息', description: 'C++ 期末', body: 'C++ 期末考试在 1 月 5 日，考场 F3a-309', type: 'reference', updatedAt: 2000 },
+	{ id: 'm2', name: '考试信息', description: 'C++ 期末', body: 'C++ 期末考试在 1 月 5 日，考场 ◆-309', type: 'reference', updatedAt: 2000 },
 	{ id: 'm3', name: 'note-en', description: 'english note', body: 'prefers examples first', type: 'project', updatedAt: 1000 },
 ]));
 fs.writeFileSync(path.join(dir, 'schedules.json'), JSON.stringify([{ id: 's1', title: '课' }]));

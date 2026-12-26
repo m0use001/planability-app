@@ -161,6 +161,26 @@ object MemoryFiles {
         )
     }
 
+    /**
+     * **改名后清掉旧镜像文件**（2026-12-16）。
+     *
+     * 改名（记忆名变了）但旧 `.md` 还在目录里时，下一次导出会**先收养孤儿文件**
+     * （[adoptStray]）——把旧名字当成一条**新记忆**收进库（originSession=0），
+     * 于是「改完名反而多出一条同名脏行」。真机实测：改名 36 条 → 导出又收养回 12 条。
+     *
+     * 所以：改名落库时同步删掉旧文件，导出再按新名写文件。
+     */
+    internal fun deleteMirrorFiles(projectId: Long, oldNames: Collection<String>) {
+        val dir = ProjectDirs.memoryDir(projectId)
+        if (!dir.isDirectory) return
+        oldNames.forEach { n ->
+            runCatching {
+                val f = File(dir, safeSlug(n) + ".md")
+                if (f.isFile) f.delete()
+            }
+        }
+    }
+
     /** 立刻导出一个项目（启动时补跑 / 防抖到期） */
     suspend fun export(projectId: Long) = withContext(Dispatchers.IO) {        val dir = ProjectDirs.memoryDir(projectId)
         if (!dir.isDirectory && !dir.mkdirs()) return@withContext

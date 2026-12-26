@@ -38,15 +38,7 @@ object DeviceFeatures {
         private set
 
     /**
-     * AI 工具贡献（B1 接线）：私密工具（◆ / ◆ / phone_*）的
-     * schema 定义、执行器、◆ 就绪门控、中文名映射都从这里注入。
-     * null（公开版）= 工具清单里根本没有这些工具——模型"看不见"，而非"调了失败"。
-     */
-    var tools: ToolContribution? = null
-        private set
-
-    /**
-     * 私密页面槽位（B3 接线）：群聊摘要、手机操控、信息采集三个页面的 @Composable。
+     * 私密页面槽位（B3 接线）：群聊摘要、信息采集两个页面的 @Composable。
      * NoOp = 槽位为 null，入口处按 [installed] 隐藏。
      */
     var screens: ScreenSlots = ScreenSlots()
@@ -58,12 +50,10 @@ object DeviceFeatures {
      */
     fun install(
         a11y: A11yGateway,
-        tools: ToolContribution?,
         screens: ScreenSlots,
         debugHooks: DebugHooks = DebugHooks(),
     ) {
         this.a11y = a11y
-        this.tools = tools
         this.screens = screens
         this.debugHooks = debugHooks
         installed = true
@@ -167,35 +157,6 @@ object DeviceFeatures {
         val label: String
     }
 
-    /**
-     * AI 工具贡献包：私密工具的 schema/执行/门控/展示四合一。
-     * 真实实现在可选包；公开版为 null（工具不出现在模型工具清单）。
-     */
-    interface ToolContribution {
-        /**
-         * 私密工具的 JSON schema 数组（org.json；构造自 ToolDef 定义——定义本体
-         * 也住在可选源集，shared 的 ToolRegistry 只留公开工具）。
-         */
-        fun extraToolSchemas(): org.json.JSONArray
-
-        /** 私密工具域/插件名集合（进 ToolRegistry 的 DOMAINS/PLUGINS 联动与设置 UI）。 */
-        fun extraDomains(): List<String>
-        fun extraPlugins(): List<String>
-
-        /**
-         * 执行入口：返回 null = 本包不认识这个工具名（主执行器继续走原 when）。
-         * 认识则执行并返回结果。分支体多为挂起 IO（读屏/截屏/手势），签名 suspend；
-         * 结果类型用主分发链同款 ToolExecResult（同模块可见）。
-         */
-        suspend fun execute(name: String, a: org.json.JSONObject): io.github.m0use001.planability.ai.ptl.ToolExecResult?
-
-        /** ◆ 桥是否就绪（ChatEngine 注入 ◆ 前的门控）；公开版恒 false。 */
-        fun shellBridgeReady(): Boolean
-
-        /** 工具名 → 中文短标签（工具行 UI）；未收录返回 null 走通用渲染。 */
-        fun toolLabel(name: String): String?
-    }
-
     /** 私密页面槽位：每个槽位 null = 该页面不存在，入口隐藏。回调由宿主页面传入。 */
     class ScreenSlots {
         /** 群聊摘要页（GroupDigestScreen）。 */
@@ -204,9 +165,6 @@ object DeviceFeatures {
             onOpenManual: () -> Unit,
             onOpenSession: (String) -> Unit,
         ) -> Unit)? = null
-
-        /** 手机操控区域页。 */
-        var phoneUseRegion: (@Composable (onDone: () -> Unit) -> Unit)? = null
 
         /** 信息采集设置页（InfoCaptureScreen）。 */
         var infoCapture: (@Composable (onDone: () -> Unit) -> Unit)? = null

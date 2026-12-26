@@ -32,12 +32,15 @@ internal sealed class ChatNode(open val key: Any) {
 /**
  * 把消息序列切成显示节点。
  *
- * 规则（刻意保守）：
- * 1. 只有「assistant 带 toolCallsJson 且正文为空」或「role=tool」才开启过程链；
- *    带正文的 assistant 永远单独成节点——正文是回答本身，合并会把它藏进折叠区。
- * 2. 链只吃连续的过程消息；遇到 user / system / 正文型 assistant 立即截断。
- * 3. 单条孤立的过程消息（例如只有工具调用没有回执、或孤立的 tool 行）仍单独渲染，
- *    保持与旧行为一致，不制造"空链"。
+ * 规则（2026-12-19 照抄 ZCode summaryGroup）：
+ * 1. 「assistant 带 toolCallsJson」或「role=tool」或「assistant 有 reasoning」是过程消息——
+ *    ZCode 的折叠组把 reasoning 行与可折叠工具调用行归进同一组，**思考在折叠里**。
+ * 2. 带正文的过程 assistant：正文**单独成一条**（`ChatNode.Single`，把 reasoning/toolCalls
+ *    清空后的副本，绝不吞正文）；它的思考与工具调用进过程链。
+ *    带工具调用的是「开场白」（放在链前），没有工具调用的是「带思考的回答」（放在链后，
+ *    ZCode 里 reasoning 行属于组、assistantText 在组外）。
+ * 3. 链只吃连续的过程消息；遇到 user / system / 非过程 assistant 立即截断。
+ * 4. 单条孤立的过程消息（例如只有工具调用没有回执、或孤立的 tool 行）仍单独渲染。
  */
 internal fun buildChatNodes(messages: List<ChatMessage>): List<ChatNode> =
     buildChatNodes(messages, emptyList())
@@ -96,16 +99,27 @@ private fun buildChatNodesPlain(messages: List<ChatMessage>): List<ChatNode> {
         var j = i
         while (j < messages.size && isProcessMessage(messages[j])) j++
         val run = messages.subList(i, j)
-        // 有 tool 回执才算"一次过程"；孤立的一条就按单条渲染
-        out += if (run.size > 1) ChatNode.Chain(run.toList()) else ChatNode.Single(run[0])
+        // 有 tool 回执 / 有工具调用才算"一次过程"；孤立的一条就按单条渲染
+        val hasTool = run.any { it.role == "tool" || it.toolCallsJson.isNotBlank() }
+        if (run.size > 1 && hasTool) {
+            // 正文 + 工具调用（开场白）：正文在链前单独一条（不藏进折叠区）
+            run.filter { it.role == "assistant" && it.content.isNotBlank() && it.toolCallsJson.isNotBlank() }
+                .forEach { out += ChatNode.Single(it.copy(reasoning = "", toolCallsJson = "")) }
+            out += ChatNode.Chain(run.toList())
+            // 思考 + 正文（收尾回答）：思考进链，正文在链后单独一条
+            run.filter { it.role == "assistant" && it.content.isNotBlank() && it.toolCallsJson.isBlank() }
+                .forEach { out += ChatNode.Single(it.copy(reasoning = "")) }
+        } else {
+            out += ChatNode.Single(run[0])
+        }
         i = j
     }
     return out
 }
 
-/** 属于"过程"的消息：工具回执，或「带工具调用且正文为空」的 assistant */
+/** 属于"过程"的消息：工具回执，或「assistant 带工具调用 / 带思考」 */
 internal fun isProcessMessage(m: ChatMessage): Boolean = when (m.role) {
     "tool" -> true
-    "assistant" -> m.toolCallsJson.isNotBlank() && m.content.isBlank()
+    "assistant" -> m.toolCallsJson.isNotBlank() || m.reasoning.isNotBlank()
     else -> false
 }

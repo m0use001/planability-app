@@ -1,0 +1,13 @@
+{
+  "tag": "fixed",
+  "final_status": "done",
+  "gfx": {
+    "frames": 824,
+    "janky": 484,
+    "janky_pct": 58.74,
+    "p50": 26,
+    "p90": 36,
+    "p95": 73
+  },
+  "mdperf_slow_lines": 2
+}

@@ -76,13 +76,12 @@ object PermPolicy {
         "note_create", "note_append",
         // v49 知识库：link/unlink 改正文（backlinks/outlinks 也走这个工具名，权限按最严的写类算）
         "note_link",
-        "file_export", "file_export_document", "file_build_deck", "file_edit_deck",
+        "file_export", "file_export_document",
         "file_edit_document", "file_edit_sheet", "calendar_export_ics",
         "memory_add", "memory_forget", "memory_invalidate", "undo_last_write",
         "automation_create", "automation_edit", "automation_delete",
         "automation_run", "automation_pin",
-        "plugin_toggle", "assistant_create", "assistant_edit", "assistant_delete",
-        "mcp_connect", "mcp_disconnect",
+        "plugin_toggle",
         "file_library_write", "file_library_delete", "file_library_mkdir", "file_library_rename",
         // 真实文件面写操作
         "fs_write_text", "fs_mkdir", "fs_move", "fs_delete",
@@ -119,7 +118,7 @@ object PermPolicy {
         "focus_add", "pending_add", "notebook_create", "note_edit",
         "note_create", "note_append",
         "memory_add",
-        "file_export", "file_export_document", "file_build_deck", "file_edit_deck",
+        "file_export", "file_export_document",
         "file_edit_document", "file_edit_sheet", "calendar_export_ics",
         "file_library_write",
         "undo_last_write"

@@ -147,4 +147,18 @@ class ChatToolRunLiveTest {
         assertTrue("ChainCall 必须 internal", src.contains("internal data class ChainCall("))
         assertTrue("toolLabel 必须 internal（LiveToolRow 依赖它）", src.contains("internal fun toolLabel("))
     }
+
+    /**
+     * 2026-12-20（用户「调用工具会出现 2 个加载中动画，2 个计时器」）：
+     * 流式行进了过程链块（assistant toolCallsJson + 工具回执已落库）后，
+     * 链头已显示「转圈 + 正在工作 N 秒」；底部再挂 LiveToolRow = 双份。
+     */
+    @Test
+    fun `流式行已在过程链里时不再挂底部活行（避免两个转圈两个计时器）`() {
+        val main = source("app/src/main/java/io/github/m0use001/planability/ui/info/ChatScreen.kt")
+        assertTrue("主窗活行条件必须排除 streamInChain（否则与链头双份）",
+            main.contains("state.streaming && streamRow != null && !streamInChain"))
+        assertTrue("streamInChain 必须按 Chain 节点 + streamingId 判",
+            main.contains("nodes.any { n -> n is ChatNode.Chain && n.msgs.any { m -> m.id == state.streamingId } }"))
+    }
 }

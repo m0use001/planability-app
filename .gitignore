@@ -54,7 +54,8 @@ __pycache__/
 /main_maps.txt
 /qairt_maps*.txt
 local.properties.bak-*
-/Uniabilityoss-readmarktext/
+/◆oss-readmarktext/
 /wt-p4/
 /home2.png
 /idle_chk.png
+tools/kd/*.jsonl

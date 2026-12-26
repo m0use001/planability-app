@@ -157,9 +157,14 @@ internal fun CompactOriginalScreen(
     var originals by remember { mutableStateOf<List<ChatMessage>>(emptyList()) }
     LaunchedEffect(sessionId, marker.id) {
         val s = Graph.chat.session(sessionId) ?: return@LaunchedEffect
-        val msgs = effectiveTranscript(Graph.chat.messagesOf(sessionId), s.clearBefore)
-        originals = msgs.filter {
-            it.id >= marker.firstCompactedMessageId && it.id <= marker.lastCompactedMessageId
+        // 2026-12-17 用户「上下文管理与压缩选择页面也打不开」根修之三：
+        // 原来这段在**主线程**跑——全量 messagesOf（SELECT *，1003 条带 toolCallsJson）
+        // 再在内存里过滤出压缩区间。挪到 Default 线程。
+        originals = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val msgs = effectiveTranscript(Graph.chat.messagesOf(sessionId), s.clearBefore)
+            msgs.filter {
+                it.id >= marker.firstCompactedMessageId && it.id <= marker.lastCompactedMessageId
+            }
         }
     }
     // 返回=直接调 onDismiss。**不能**走 LocalOverlayClose：本屏由 ChatScreen 直接挂载
@@ -168,7 +173,7 @@ internal fun CompactOriginalScreen(
     io.github.m0use001.planability.app.PredictiveBackOverlay(onBack = {
         haptics.perform(io.github.m0use001.planability.core.HapticEngine.Kind.Tap)
         onDismiss()
-    }) {
+    }, fullscreen = true) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -199,35 +204,48 @@ internal fun CompactOriginalScreen(
                     )
                 }
             }
-            Column(
+            // 2026-12-17 用户「上下文管理与压缩选择页面也打不开」根修之四：
+            // 原来这里是 **Column + verticalScroll + originals.forEach**——全部原文
+            // 一次性进组合，大区间（几百条）直接撑爆堆/卡死。改成 LazyColumn：
+            // 只有可见的条目被组合，滚到哪渲到哪。
+            // 外框（tertiaryContainer 底 + 描边）改为**逐条**套在每个 item 上——
+            // 视觉语言不变（整段仍被一圈不同底色的框围住），但不必把整段一次性组合出来。
+            androidx.compose.foundation.lazy.LazyColumn(
                 Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 14.dp)
-                    .padding(bottom = 14.dp)
+                    .padding(bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                CompactedOriginalFrame {
-                    originals.forEach { m ->
-                        val who = when (m.role) {
-                            "user" -> "用户"
-                            "tool" -> "工具结果"
-                            else -> "助手"
-                        }
-                        Column {
-                            Text(
-                                who,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.tertiary
-                            )
-                            Text(
-                                m.content.ifBlank {
-                                    if (m.toolCallsJson.isNotBlank()) "（工具调用）" else "（空）"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
+                item {
+                    CompactedOriginalFrameHeader()
+                }
+                items(originals.size) { idx ->
+                    val m = originals[idx]
+                    val who = when (m.role) {
+                        "user" -> "用户"
+                        "tool" -> "工具结果"
+                        else -> "助手"
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .compactOriginalFrameModifier()
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            who,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                        Text(
+                            m.content.ifBlank {
+                                if (m.toolCallsJson.isNotBlank()) "（工具调用）" else "（空）"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
             }
@@ -238,32 +256,50 @@ internal fun CompactOriginalScreen(
 /** 被压缩原文的**外框**：不同背景色 + 边框，把这段圈出来（用户明确要求）。 */
 @Composable
 internal fun CompactedOriginalFrame(content: @Composable () -> Unit) {
-    val cs = MaterialTheme.colorScheme
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            // 压缩区背景：tertiaryContainer 低透明（与普通气泡的 surfaceContainer 明显不同）
-            .background(cs.tertiaryContainer.copy(alpha = 0.35f))
-            .border(1.dp, cs.tertiary.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+            .compactOriginalFrameModifier()
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(cs.tertiary)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                "以下为已压缩的原文（不进模型上下文）",
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = cs.tertiary
-            )
-        }
+        CompactedOriginalFrameHeader()
         content()
+    }
+}
+
+/**
+ * 外框的**唯一来源**（2026-12-17）：原来这套样式只写在 [CompactedOriginalFrame] 里，
+ * 原文页改 LazyColumn 后需要逐条套同样的框——样式拆成 modifier + header 两半，
+ * 两处共用，绝不复制第二份（复制就会漂）。
+ */
+@Composable
+private fun Modifier.compactOriginalFrameModifier(): Modifier {
+    val cs = MaterialTheme.colorScheme
+    return this
+        .clip(RoundedCornerShape(14.dp))
+        // 压缩区背景：tertiaryContainer 低透明（与普通气泡的 surfaceContainer 明显不同）
+        .background(cs.tertiaryContainer.copy(alpha = 0.35f))
+        .border(1.dp, cs.tertiary.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+}
+
+/** 外框顶部的说明行（圆点 + 「以下为已压缩的原文」）。 */
+@Composable
+private fun CompactedOriginalFrameHeader() {
+    val cs = MaterialTheme.colorScheme
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(cs.tertiary)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            "以下为已压缩的原文（不进模型上下文）",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = cs.tertiary
+        )
     }
 }

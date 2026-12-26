@@ -136,6 +136,10 @@ class MainActivity : FragmentActivity() {
                 // 先清「记忆清零、场景还挂着」的孤儿场景（幂等迁移），再导出——
                 // 否则场景.md 会继续输出已失效项目的场景（2026-11-05 用户实报）
                 io.github.m0use001.planability.data.Graph.memories.sweepOrphanScenes()
+                // 2026-12-16：存量脏名一次性修复（模型把发言编号/scene 句当记忆名，
+                // 经 safeSlug 变成项目记忆目录里的脏文件名）。必须在 exportAll **之前**，
+                // 这样导出会按新名写文件、末尾的 keep 循环顺手删掉旧文件。
+                io.github.m0use001.planability.ai.MemoryNameRepair.runOnce()
                 io.github.m0use001.planability.data.MemoryFiles.exportAll()
             }
             // 四个子目录恒齐全：Syncthing 电脑端与文件库都能立刻看到结构

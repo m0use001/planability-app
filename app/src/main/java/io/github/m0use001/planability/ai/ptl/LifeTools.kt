@@ -344,6 +344,13 @@ internal object LifeTools {
         var titleEdited = false
         a.optString("title").takeIf { it.isNotBlank() }?.let { nt = nt.copy(title = it.trim()); titleEdited = true }
         a.optString("place").takeIf { it.isNotBlank() }?.let { nt = nt.copy(place = it.trim()) }
+        // 2026-12-07 用户反馈「草稿状态下的备注改不了」：补 note→extra。
+        // commit 的 note 取值 = payload 的 note 优先、extra 兜底（PendingImporter §45），
+        // 所以这里必须把 payload 的 note 一起覆盖，否则入库还原旧备注（payload 坑同 title/place）。
+        var noteEdited = false
+        a.optString("note").takeIf { it.isNotBlank() }?.let {
+            nt = nt.copy(extra = it.trim()); noteEdited = true
+        }
         a.optString("kind").takeIf { it.isNotBlank() }?.let { k ->
             if (k != "todo" && k != "schedule") return ToolExecResult.fail("kind 只能是 todo/schedule")
             nt = nt.copy(kind = k)
@@ -364,6 +371,7 @@ internal object LifeTools {
         if (pb != null) {
             if (titleEdited) pb.put("title", nt.title)
             if (nt.place != item.place) pb.put("place", nt.place)
+            if (noteEdited) pb.put("note", nt.extra)
             if (timeEdited) {
                 // payload 优先于草稿字段——时间键必须删掉，否则 commit 还原旧时间
                 listOf("date", "due", "time", "start", "end").forEach { k -> pb.remove(k) }
@@ -379,6 +387,7 @@ internal object LifeTools {
         if (nt.title != item.title) diffs += "标题「" + item.title + "」→「" + nt.title + "」"
         if (nt.timeText != item.timeText) diffs += "时间「" + item.timeText.ifBlank { "无" } + "」→「" + nt.timeText + "」"
         if (nt.place != item.place) diffs += "地点→" + nt.place
+        if (nt.extra != item.extra) diffs += "备注→" + nt.extra
         if (nt.kind != item.kind) diffs += "类型→" + nt.kind
         return ToolExecResult.ok(
             "已改草稿 #" + id + "：" + diffs.joinToString("；") +

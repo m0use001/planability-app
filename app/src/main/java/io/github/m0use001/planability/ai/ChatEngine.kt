@@ -52,7 +52,31 @@ data class ChatUiState(
      * （session 1293 三轮 file_library_write 每轮间隔 2 分钟实录）。
      * UI 据此把「思考中」升级为「正在调用 <工具>」。执行开始/轮结束/出错时清空。
      */
-    val callingTool: String = ""
+    val callingTool: String = "",
+    /**
+     * 2026-12-18：**最近一轮的前缀缓存命中率**（0..100；-1 = 还没有数据）。
+     *
+     * 为什么要露给用户：DeepSeek 的 prompt 顺序是 system → tools → messages，
+     * **tools 块一变，它之后的整段历史（真机 24K~38K tokens）全部失去缓存** →
+     * 那一轮就是「几个 tok/s」、用户体感是「AI 输出时掉帧」。
+     * 12-16 修过一次（易变尾巴移出 system + 工具子集粘住），但粘住是**累加式**的，
+     * 每轮路由出新工具就追加 → tools 块又变 → 命中率从 96.5% 掉回 18.5%
+     * （真机 usage 账本实测：session 284 第三轮 cached=32384，session 288 后两轮 cached=4480）。
+     * 修法：云端工具集**首轮定下后冻结**（见 [StickyToolSet]）。
+     *
+     * 现在把命中率显示出来：**用户能一眼看出「这轮是 96% 还是 18%」**，
+     * 不用再靠 agent 去翻 usage.jsonl。
+     */
+    val cacheHitPct: Int = -1,
+    /**
+     * 2026-12-24：**发送进行中的瞬态进度行**（换号/限流等待/排队）。
+     * 背景=用户实报「发消息后模型没回复，界面毫无反馈、像卡死、也没法暂停」：
+     * 池调度在换号/等冷却时原来完全静默（最长 120s）。RoutedStream 现在发
+     * StreamEvent.Progress，ChatEngine 写到这里，输入区进度槽显示——用户能看到
+     * 在换号而不是卡死，且随时可点停止（整条链路均可取消）。
+     * 收到 Content/Reasoning/结束即清空（正文开始流式后进度行无意义）。
+     */
+    val progressLine: String = ""
 ) {
     val streaming: Boolean get() = streamingId != null
 }
@@ -115,6 +139,13 @@ object ChatEngine {
         // 于是来回跳。统一到 assemble 口径（唯一真源）：数字稳定，含义明确
         // ＝「这一轮实际占用多少上下文窗口」。
         recomputeCtxTokens(sessionId)
+        // 2026-12-24：重进会话 / App 重启后 cacheHitPct 内存态丢了（-1）→ 上下文面板
+        // 「最近一轮缓存命中」变成「暂无数据」（用户：「重进会话把缓存命中率覆盖了」）。
+        // 从 usage.jsonl 台账读回该会话最近一轮 main 请求的真实命中率（纯读，不造假 0）。
+        if (f.value.cacheHitPct < 0) {
+            val pct = UsageLedger.lastHitPctForSession(sessionId)
+            if (pct >= 0) f.value = f.value.copy(cacheHitPct = pct)
+        }
     }
 
     /** 会话模型解析：会话行 model 名 → 供应商表启用模型；未命中回退全局 active（v7） */
@@ -518,10 +549,15 @@ object ChatEngine {
                 val system = systemOverride + "\n当前时间：${t.year}年${t.monthValue}月${t.dayOfMonth}日。"
                 listOf(ChatApiMessage("system", system)) + plan.messages.drop(1)
             } else plan.messages
-            // storeUserText：assemble 从消息表读回的是**占位**——末尾本轮 user 换回完整原文，
-            // 保证模型收到原文，而历史里的既有轮次仍是占位（原文只进当轮）
-            if (storeUserText != null && msgs.lastOrNull()?.role == "user") {
-                msgs.dropLast(1) + ChatApiMessage("user", userText)
+            // storeUserText：assemble 从消息表读回的是**占位**——本轮 user 换回完整原文，
+            // 保证模型收到原文，而历史里的既有轮次仍是占位（原文只进当轮）。
+            // 2026-12-16：易变尾部挪到历史之后后，**最后一条消息不一定是 user**
+            // （后面还有易变尾部 / post_history），所以按「最后一条 user」定位，不靠末尾。
+            if (storeUserText != null) {
+                val idx = msgs.indexOfLast { it.role == "user" }
+                if (idx >= 0) {
+                    msgs.toMutableList().also { it[idx] = ChatApiMessage("user", userText) }
+                } else msgs
             } else msgs
         }
 
@@ -558,6 +594,8 @@ object ChatEngine {
                     is StreamEvent.Reasoning -> { reasoning += ev.text; flush(false) }
                     is StreamEvent.ToolCallDelta -> Unit
                     is StreamEvent.Usage -> { tokensIn = ev.tokensIn; tokensOut = ev.tokensOut }
+                    // 2026-12-24 池调度进度（一次性调用无 UI 槽，忽略即可——Flow 会正常推进）
+                    is StreamEvent.Progress -> Unit
                     // 这条是「非主循环」的一次性调用（payload 直发、无工具）；
                     // 服务端搜索来源不会出现在这里（没传 tools），按空处理。
                     is StreamEvent.Sources -> Unit
@@ -666,24 +704,29 @@ object ChatEngine {
             val card = AgentCard.parse(assistant?.card, assistant?.systemPrompt ?: "")
             val toolsEnabled = card.scaffoldTools
             val toolsJson = if (!toolsEnabled) JSONArray()
-            else ToolRouter.route(ToolRegistry.toToolsJson(enabledDomains, enabledPlugins), routeQuery)
-            // v43：◆ 只在 ◆ 可用时注入——没有执行通道就别让模型看见，
-            // 否则它会把"环境不可用"当成工具坏了反复重试。isReadyQuiet 不写日志、不触发 binder 请求。
-            // 2026-11-26 开源根治：◆ 状态经 DeviceFeatures.tools 查询（设备包的门控）；
-            // 公开版 tools=null → 不进此分支（那里本来也没有 ◆）。
-            if (toolsEnabled && DeviceFeatures.tools?.shellBridgeReady() != true) {
-                for (i in toolsJson.length() - 1 downTo 0) {
-                    val fn = toolsJson.optJSONObject(i)?.optJSONObject("function") ?: continue
-                    if (fn.optString("name") == "◆") toolsJson.remove(i)
-                }
-            }
-            if (toolsEnabled) {
-                runCatching { io.github.m0use001.planability.ai.mcp.McpBridge.appendTools(toolsJson) }
-            }
+            else StickyToolSet.json(
+                sessionId = sessionId,
+                full = ToolRegistry.toToolsJson(enabledDomains, enabledPlugins),
+                query = routeQuery,
+                // 本地端侧不粘（2026-12-22 根修：shell 活体状态并入首轮判定，
+                // 不再每轮按 binder 状态摘 ◆——那会让 tools 逐轮变字节，
+                // 真机会话 283 实测 22 连发命中率仅 2%，24.6 万历史每轮全价重 prefill）
+                local = cfg.baseUrl.contains("127.0.0.1:18181") || cfg.baseUrl.contains("localhost:18181"),
+                // B3 手机操控已删（含 ◆）：无 shell 工具可门控，恒 false
+                shellReady = false,
+            )
+            // v40 台账补强（2026-12-22）：tools 内容哈希进 usage.jsonl——
+            // 「命中率为什么崩」从此可归因：相邻两轮 toolsHash 不同 = tools 又变了
+            val toolsHash = runCatching {
+                java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(toolsJson.toString().toByteArray()).joinToString("") { "%02x".format(it) }.take(12)
+            }.getOrNull()
             val plan = ContextEngine.assemble(
                 sessionId, session, toolsEnabled = toolsEnabled,
                 linked = linkedItems, toolsJson = toolsJson.toString()
             )
+            // 2026-12-26：前缀分段哈希进台账——命中归零时能分清是 system 还是历史开头变了
+            val (sysHash, histHash) = ContextEngine.prefixHashes(plan.messages)
             ContextEngine.writeManifest(sessionId, plan)
             f.value = f.value.copy(ctxTokens = plan.totalTokens)
             val effectiveTemperature = card.temperature ?: assistant?.temperature ?: temperature
@@ -707,10 +750,14 @@ object ChatEngine {
             var endStatus = "done"
             var errorMsg = ""
 
-            suspend fun flushRow(content: String, reasoning: String, force: Boolean) {
+            suspend fun flushRow(contentSb: StringBuilder, reasoningSb: StringBuilder, force: Boolean) {
                 val now = System.currentTimeMillis()
                 if (force || now - lastFlush > 600) {
                     lastFlush = now
+                    // 2026-12-25 掉帧根修：只在真正落盘时快照成 String（600ms 一次），
+                    // 不再每 token 复制整篇已生成文本（O(L)/token → O(L)/600ms）。
+                    val content = contentSb.toString()
+                    val reasoning = reasoningSb.toString()
                     Graph.chat.messageById(currentRowId)?.let {
                         Graph.chat.updateMessage(it.copy(content = content, reasoning = reasoning))
                     }
@@ -722,12 +769,18 @@ object ChatEngine {
             }
 
             /** 节流版：只在距上次写 state ≥55ms 时才 commit。累积量 content/reasoning
-             * 本就是全量真值，晚两帧不丢字；结束路径走 updateStateRow（即时）兜底最终态。 */
-            fun flushStateRowThrottled(rowId: Long, content: String, reasoning: String) {
+             * 本就是全量真值，晚两帧不丢字；结束路径走 updateStateRow（即时）兜底最终态。
+             * 2026-12-25：入参改 StringBuilder，只在 commit 时 toString()——每 token 的
+             * O(L) 全量字符串拷贝是主线程掉帧底层原因，现在降为 18Hz 一次。
+             * @return 本次是否真的 commit（调用方据此更新 lastContent/lastReasoning 快照） */
+            fun flushStateRowThrottled(rowId: Long, contentSb: StringBuilder, reasoningSb: StringBuilder): Boolean {
                 val now = System.currentTimeMillis()
-                if (now - lastStateFlush < 55) return
+                if (now - lastStateFlush < 55) return false
                 lastStateFlush = now
+                val content = contentSb.toString()
+                val reasoning = reasoningSb.toString()
                 updateStateRow(rowId) { it.copy(content = content, reasoning = reasoning) }
+                return true
             }
 
             suspend fun finalizeRow(
@@ -773,8 +826,10 @@ object ChatEngine {
                 // 根本不够（每页一次 web_fetch + 分页续读，动辄 20+ 轮），一到顶就断在半路。
                 // 放到 24；防死循环不靠轮数，靠 LoopDetector（同参 3 连熔断、两次熔断终止）。
                 rounds@ for (round in 0 until 24) {
-                    var roundContent = ""
-                    var roundReasoning = ""
+                    // 2026-12-25 掉帧根修：StringBuilder 累积（append 摊还 O(1)），
+                    // 下游 55ms/600ms 节流点才 toString()；原 `+=` 每 token 在主线程全量复制整篇。
+                    val roundContent = StringBuilder()
+                    val roundReasoning = StringBuilder()
                     // 2026-11-14：本轮服务端联网搜索的来源与轨迹（DeepSeek 云端工具）；
                     // 收尾时附到正文末尾，见 StreamEvent.Sources 分支。
                     var serverSources: List<io.github.m0use001.planability.shared.DeepSeekSources.Source> = emptyList()
@@ -789,6 +844,32 @@ object ChatEngine {
                                 io.github.m0use001.planability.data.Graph.appContext, sessionId
                             )
                         }.getOrNull()
+                        // 2026-12-19 **缓存前缀指纹探针**（CacheProbe）：12-19 上午账本实测命中率仅
+                        // ~12%（cachedTokens=4865 恒定，tokensIn 34K→41K 递增），但代码路径上
+                        // system/工具/历史前缀都应逐轮字节稳定（工具冻结+schema memo、画像 50 次
+                        // 整理才重建、无 MCP、无历史截断）——矛盾说明有肉眼看不到的段在轮间变化。
+                        // 这里对请求各 checkpoint 打 CRC32 指纹：连续两轮对比，**第一个变掉的
+                        // checkpoint 就是打穿缓存的可变段**（sys/tools/历史头/每 16 条/末条）。
+                        run {
+                            fun crc(s: String): Long {
+                                val c = java.util.zip.CRC32()
+                                c.update(s.toByteArray(Charsets.UTF_8))
+                                return c.value
+                            }
+                            val fp = StringBuilder("round=$round n=${history.size}")
+                                .append(" sys=").append(crc(history.firstOrNull()?.content ?: ""))
+                                .append(" tools=").append(crc(toolsJson.toString()))
+                            var acc = java.util.zip.CRC32()
+                            history.forEachIndexed { i, m ->
+                                acc.update(m.role.toByteArray(Charsets.UTF_8))
+                                acc.update(m.content.toByteArray(Charsets.UTF_8))
+                                acc.update(m.toolCallsJson.toByteArray(Charsets.UTF_8))
+                                acc.update(m.reasoning.toByteArray(Charsets.UTF_8))
+                                // 每条都打（不只 checkpoint）：定位轮间同一条消息的字节差
+                                fp.append(" h").append(i).append('=').append(acc.value)
+                            }
+                            android.util.Log.i("CacheProbe", fp.toString())
+                        }
                         // 2026-11-02 多账号池（同 todoCreate 口径；工具轮的 toolsJson 原样透传）
                         io.github.m0use001.planability.ai.pool.RoutedStream.streamChatPooled(
                             cfg.modelName, cfg, effectiveTemperature, toolsJson,
@@ -796,6 +877,13 @@ object ChatEngine {
                             send = { c ->
                                 SseTransport.streamChat(c, history, effectiveTemperature, toolsJson,
                                     thinking = session.thinking, exportDir = imageExportDir,
+                                    // 2026-12-14：端点拒「工具+思考关」时本轮翻自适应重发，
+                                    // 会话思考档一并落成自适应——否则下一轮又先吃一次 400。
+                                    onThinkingFallback = {
+                                        Graph.appScope.launch {
+                                            Graph.chat.setSessionThinking(sessionId, "")
+                                        }
+                                    },
                                     // 2026-11-14 四象限：会话级联网开关（'' 跟随全局 / '1' 强制 / '0' 强制关）
                                     webSearch = when (session.webSearch) {
                                         "1" -> true
@@ -806,15 +894,24 @@ object ChatEngine {
                         ).collect { ev ->
                             when (ev) {
                                 is StreamEvent.Content -> {
-                                    roundContent += ev.text
-                                    lastContent = roundContent
-                                    flushStateRowThrottled(currentRowId, roundContent, roundReasoning)
+                                    roundContent.append(ev.text)
+                                    // 正文开始：清进度行（换号/等待提示已完成使命）
+                                    if (f.value.progressLine.isNotEmpty()) f.value = f.value.copy(progressLine = "")
+                                    if (flushStateRowThrottled(currentRowId, roundContent, roundReasoning)) {
+                                        lastContent = roundContent.toString()
+                                    }
                                     flushRow(roundContent, roundReasoning, false)
                                 }
                                 is StreamEvent.Reasoning -> {
-                                    roundReasoning += ev.text
-                                    lastReasoning = roundReasoning
-                                    flushStateRowThrottled(currentRowId, roundContent, roundReasoning)
+                                    roundReasoning.append(ev.text)
+                                    if (f.value.progressLine.isNotEmpty()) f.value = f.value.copy(progressLine = "")
+                                    if (flushStateRowThrottled(currentRowId, roundContent, roundReasoning)) {
+                                        lastReasoning = roundReasoning.toString()
+                                    }
+                                }
+                                // 2026-12-24 池调度进度（换号/限流等待）：写状态行给输入区显示
+                                is StreamEvent.Progress -> {
+                                    f.value = f.value.copy(progressLine = ev.text)
                                 }
                                 is StreamEvent.ToolCallDelta -> {
                                     val acc = toolAcc.getOrPut(ev.index) { CallAcc() }
@@ -884,10 +981,14 @@ object ChatEngine {
                             "\n\n" + io.github.m0use001.planability.shared.DeepSeekSources
                                 .render(serverSources, serverTraces)
                         else ""
-                        finalizeRow(currentRowId, roundContent + sourcesBlock, roundReasoning, "done", "", withTokens = true)
+                        val finalRoundContent = roundContent.toString()
+                        val finalRoundReasoning = roundReasoning.toString()
+                        lastContent = finalRoundContent
+                        lastReasoning = finalRoundReasoning
+                        finalizeRow(currentRowId, finalRoundContent + sourcesBlock, finalRoundReasoning, "done", "", withTokens = true)
                         updateStateRow(currentRowId) {
                             it.copy(
-                                content = roundContent + sourcesBlock, reasoning = roundReasoning,
+                                content = finalRoundContent + sourcesBlock, reasoning = finalRoundReasoning,
                                 tokensIn = tokensIn, tokensOut = tokensOut, status = "done", error = ""
                             )
                         }
@@ -914,16 +1015,20 @@ object ChatEngine {
                             )
                         }
                     }.toString()
-                    finalizeRow(currentRowId, roundContent, roundReasoning, "done", "", withTokens = false, toolCallsJson = callsJson)
-                    updateStateRow(currentRowId) { it.copy(content = roundContent, reasoning = roundReasoning, status = "done", toolCallsJson = callsJson) }
+                    val roundContentStr = roundContent.toString()
+                    val roundReasoningStr = roundReasoning.toString()
+                    lastContent = roundContentStr
+                    lastReasoning = roundReasoningStr
+                    finalizeRow(currentRowId, roundContentStr, roundReasoningStr, "done", "", withTokens = false, toolCallsJson = callsJson)
+                    updateStateRow(currentRowId) { it.copy(content = roundContentStr, reasoning = roundReasoningStr, status = "done", toolCallsJson = callsJson) }
                     // 参数生成期结束：callingTool 交给 LiveToolRow（执行期）接棒
                     if (f.value.callingTool.isNotBlank()) f.value = f.value.copy(callingTool = "")
                     history.add(
                         ChatApiMessage(
-                            "assistant", roundContent,
+                            "assistant", roundContentStr,
                             toolCallsJson = callsJson,
                             // 思考模型必须回传，否则下一轮 400（真机 09:07 抓到）
-                            reasoning = roundReasoning
+                            reasoning = roundReasoningStr
                         )
                     )
 
@@ -947,7 +1052,12 @@ object ChatEngine {
                             toolCallId = callId, status = "done", createdAt = AppTime.nowMillis()
                         )
                         val toolRowId = Graph.chat.insertMessage(toolRow)
-                        history.add(ChatApiMessage("tool", result.payload, toolCallId = callId))
+                        // 2026-12-16：与 assemble 同一口径裁（头+尾预算）——这里塞进 history 的
+                        // 原本是**原文**，绕过了 wire 截断与历史预算；一次大文件读取就能把
+                        // 上下文顶到几十 K token（实测该会话 38K → 解码塌到 4 tok/s）。
+                        // DB 行仍存全文（可追溯），线上只发裁过的。
+                        val wire = truncateToolResultWire(result.payload)
+                        history.add(ChatApiMessage("tool", wire.text, toolCallId = callId))
                         f.value = f.value.copy(messages = f.value.messages + toolRow.copy(id = toolRowId))
                     }
                     if (guardTrips >= 2) {
@@ -986,7 +1096,7 @@ object ChatEngine {
                 withContext(NonCancellable) {
                     finalizeRow(currentRowId, lastContent, lastReasoning, "stopped", "", withTokens = true)
                     updateStateRow(currentRowId) { it.copy(content = lastContent, reasoning = lastReasoning, status = "stopped") }
-                    f.value = f.value.copy(streamingId = null, callingTool = "")
+                    f.value = f.value.copy(streamingId = null, callingTool = "", progressLine = "")
                 }
                 jobs.remove(sessionId)
                 io.github.m0use001.planability.app.StreamKeepService.release(Graph.appContext)
@@ -995,9 +1105,9 @@ object ChatEngine {
             if (endStatus == "error") {
                 finalizeRow(currentRowId, lastContent, lastReasoning, "error", errorMsg, withTokens = true)
                 updateStateRow(currentRowId) { it.copy(content = lastContent, reasoning = lastReasoning, status = "error", error = errorMsg) }
-                f.value = f.value.copy(streamingId = null, callingTool = "", notice = errorMsg)
+                f.value = f.value.copy(streamingId = null, callingTool = "", notice = errorMsg, progressLine = "")
             } else {
-                f.value = f.value.copy(streamingId = null, callingTool = "")
+                f.value = f.value.copy(streamingId = null, callingTool = "", progressLine = "")
             }
             jobs.remove(sessionId)
             io.github.m0use001.planability.app.StreamKeepService.release(Graph.appContext)
@@ -1020,7 +1130,29 @@ object ChatEngine {
             if (endStatus == "done") {
                 scheduleNaming(sessionId)
                 scheduleSummaryAfterTurn(sessionId)
-                ContextEngine.appendUsage(sessionId, "main", cfg.modelName, tokensIn, tokensOut, cachedIn)
+                ContextEngine.appendUsage(sessionId, "main", cfg.modelName, tokensIn, tokensOut, cachedIn, toolsHash = toolsHash, sysHash = sysHash, histHash = histHash)
+                // 2026-12-18：把**前缀缓存命中率**回填到 UI 状态——
+                // 用户能一眼看出「这轮是 96% 还是 18%」。
+                // 命中率掉到 20% 以下 = tools 块（或 system 尾巴）变了 → 整段历史重算 → 输出变慢。
+                val cachedNow = cachedIn
+                val hitPct = if (tokensIn > 0 && cachedNow != null) {
+                    (cachedNow * 100 / tokensIn).coerceIn(0, 100)
+                } else -1
+                if (hitPct >= 0) {
+                    f.value = f.value.copy(cacheHitPct = hitPct)
+                    // CacheProbe 回执半边：与请求指纹同一 logcat tag，一轮一对好比对。
+                    android.util.Log.i(
+                        "CacheProbe",
+                        "resp in=$tokensIn cached=${cachedNow ?: -1} hit=$hitPct%"
+                    )
+                    if (hitPct < 30 && tokensIn > 4000) {
+                        android.util.Log.w(
+                            "ChatEngine",
+                            "前缀缓存命中率仅 $hitPct%（输入 $tokensIn tok / 命中 ${cachedIn ?: 0} tok）" +
+                                "——tools 块或 system 尾巴变了，整段历史将重新 prefill（输出会明显变慢）"
+                        )
+                    }
+                }
                 MemoryPipeline.afterTurn(sessionId)
             }
         }
@@ -1062,10 +1194,59 @@ object ChatEngine {
      * 超时=跳过本次、历史原样保留，绝不能让会话界面因模型卡住而永久冻结。
      */
     private const val COMPACT_TIMEOUT_MS = 180_000L
-    private const val SUMMARY_THRESHOLD_TOKENS = 2800
+    // 2026-12-18：阈值不再写死 —— 按模型窗口推导（见 ContextEngine.summaryThreshold）
     private const val SUMMARY_CAP_CHARS = 6000
-    /** 条数兜底阈值：还不到 token 线，但已经攒了这么多条也压一次 */
-    private const val SUMMARY_MIN_MESSAGES = 12
+
+    /**
+     * 滚动摘要的系统提示词（2026-12-10 加「新旧冲突以最新为准」规则）。
+     *
+     * 背景（真机◆「辅助学习微积分」实录）：memoryPrompt 满载滚动（6000 字 cap），
+     * 旧批次的「未完成：4.2 余页、4.3 收尾」会驻留数轮；而对应的「已完成」记忆反被
+     * 记忆自审软删 —— 模型只看摘要就把过期进度当现状，反过来问用户「要不要回去补 4.2」。
+     * 给摘要模型两条硬规则：
+     * ① 已有摘要只是历史记录，进度/未完成类旧账与新增对话里用户最新说法冲突时**以最新为准**；
+     * ② 未完成事项只列到新增对话结束时仍未成立的。
+     * 守卫：SummaryPromptGuardTest 钉住这两条关键词，改提示词丢了规则会红。
+     */
+    internal const val ROLLING_SUMMARY_SYS_PROMPT =
+        "你是对话摘要助手。把对话历史压缩为不超过 200 字的中文要点摘要：保留关键事实、用户偏好、已做的决定、未完成事项与日期。" +
+            "已有摘要只是历史记录，可能已过期：进度与未完成事项若与新增对话里用户最新的说法冲突，以最新说法为准，已完成的事项不要写成未完成。" +
+            "未完成事项只列到新增对话结束时仍未完成的。" +
+            "第一行固定写【当前状态】加一句话：当前正在学/做到哪一步、最近一次确定的结论、日期（例如「12/18：正在学4.4第三段，4.5未开始」）。" +
+            "【当前状态】是唯一描述当前进度的行，其余要点里不要再重复写进度。" +
+            "摘要里出现的数字、章节号、日期、公式编号必须原样照抄，不得改写、四舍五入或近似；" +
+            "不要复制助手的整段原文或公式推导过程，只写结论要点。" +
+            // 2026-12-20（◆ 实证）：12-17 一轮助手误答「文件工具没挂上」被写进摘要，
+            // 之后每一轮模型都读到「工具没挂上」这句自己编的借口 → 从此不再尝试调工具、
+            // 直接告诉用户「我手上只有联网搜索，读不了本地文件」——**自证预言**。
+            // 助手对自身能力的辩解是模型判断不是事实，不许进摘要。
+            "不要把助手对自身能力/工具的辩解当事实写进摘要（例如「文件工具未挂上」「读不了本地文件」「我没有某工具/某能力」——那是当轮模型自己的说法，不代表真实能力）；" +
+            "只写用户请求了什么、完成没有、还差什么，不要复述这类辩解。" +
+            "每条要点末尾标注它依据的来源消息编号，格式如（#123）或（#123-#127），只标确实依据了的编号，没有依据的不标。" +
+            "直接输出摘要正文，不要解释。"
+    /**
+     * 区间摘要（manualCompactRange / askSummaryModel）的系统提示词：没有「已有摘要」可对照，
+     * 只带「未完成只列到段末」这条硬规则（同 2026-12-10 ◆ 的过期进度教训）。
+     */
+    internal const val RANGE_SUMMARY_SYS_PROMPT =
+        // 2026-12-23 结构性根治（用户拍板「质量门是打地鼠，换模型又不行」）：
+        // 从「自由文本 + 事后正则猜转录」改成「正向 JSON 契约」——转录在结构上就不是
+        // 合法 JSON，无论模型换什么写法都过不了解析。仍不提任何长度约束
+        // （12-22 两次拍板：不许 200 字硬限、不许按条数预算）。
+        "你是对话摘要助手。把给定的对话历史压缩为结构化摘要，**只输出一个 JSON 对象，不要输出任何解释或多余文字**。\n" +
+            "JSON 必须恰好包含这四个键，每个键的值都是字符串数组（没有内容就用空数组 []）：\n" +
+            "\"facts\": 关键事实——学到的知识点、公式、推导结论、代码要点、具体数据、日期；\n" +
+            "\"decisions\": 已做出的决定；\n" +
+            "\"pending\": 未完成事项只列到这段对话结束时仍未成立的，后文已解决或已完成的不要写进来；\n" +
+            "\"preferences\": 用户表达过的偏好、习惯、要求。\n" +
+            "规则：\n" +
+            "- 每个数组元素是一条独立的中文要点，必须是**重新表述**，禁止把对话原文整段复制进来，禁止逐条复述，禁止复制整段工具输出。\n" +
+            "- 数字、章节号、日期、公式编号必须原样照抄，不得改写、四舍五入或近似。\n" +
+            "- 不要用固定字数或按消息条数限制自己，该详细就详细，信息不丢。\n" +
+            "- 不要把助手对自身能力/工具的辩解当事实写进摘要（例如「文件工具未挂上」「读不了本地文件」「我没有某工具/某能力」）。\n" +
+            "- 每条要点末尾标注它依据的来源消息编号，格式如（#123）或（#123-#127），只标确实依据了的编号，没有依据的不标。\n" +
+            "输出格式示例：\n" +
+            "{\"facts\":[\"…（#1146）\"],\"decisions\":[\"…（#1147-#1149）\"],\"pending\":[\"…\"],\"preferences\":[\"…\"]}"
 
     /**
      * 清除之前上下文：游标推到最后一条消息，下一轮请求只带其后的增量。
@@ -1158,11 +1339,11 @@ object ChatEngine {
             lastCompactBlockedReason = "没有新的可压缩内容（最近的消息要保留）"
             return false
         }
-        val older = transcript.subList(fromIdx, cut)
+        val olderAll = transcript.subList(fromIdx, cut)
         // 前置检查（C 组 preflight）：流式中 / 没有可压内容直接回 false。
         // 生成中的回复压缩不到，检查点也不能插到它前面（rikkahub compressConversation 第一条）。
         val streaming = flowOf(sessionId).value.streaming
-        when (Compaction.preflight(streaming, older.size)) {
+        when (Compaction.preflight(streaming, olderAll.size)) {
             Compaction.BlockReason.STREAMING -> {
                 lastCompactBlockedReason = "正在生成回复，压缩要等它结束"
                 return false
@@ -1175,11 +1356,34 @@ object ChatEngine {
         }
         // token 必须按**整条**算：只算 content 会把"空 content 但带一大坨 toolCallsJson 的 assistant"
         // 估成 0，既骗过阈值也骗过 capHistory。
-        val olderTokens = older.sumOf { estMessageTokens(it) }
-        if (!force && olderTokens < SUMMARY_THRESHOLD_TOKENS && older.size < SUMMARY_MIN_MESSAGES) {
-            lastCompactBlockedReason = "还没到压缩阈值（当前约 $olderTokens tokens）"
+        // 2026-12-18：阈值按**会话模型窗口**推导（1M 的 deepseek-flash → 150K 才压），
+        // 不再写死 2800 +「≥12 条消息就跑」的绝对触发——那是「假定必须自动压缩」的由来。
+        val olderTokensAll = olderAll.sumOf { estMessageTokens(it) }
+        // 2026-12-26：端侧模型窗口走实际生效 nCtx（LocalEngine.windowFor），不再兜底 1M——
+        // 与 ContextEngine 预算侧同口径（压缩阈值也必须按真窗口推）。
+        val winModel = resolveSessionCfg(sessionId).modelName
+        val modelWindow = io.github.m0use001.planability.ai.local.LocalEngine
+            .windowFor(io.github.m0use001.planability.data.Graph.appContext, winModel)
+            ?: io.github.m0use001.planability.data.contextWindowOf(winModel)
+        val threshold = ContextEngine.summaryThreshold(ContextEngine.historyBudget(modelWindow))
+        if (!force && olderTokensAll < threshold) {
+            lastCompactBlockedReason = "还没到压缩阈值（当前约 $olderTokensAll tokens，阈值 $threshold：" +
+                "按模型窗口 ${modelWindow / 1000}K 推导）"
             return false
         }
+        // 2026-12-20（用户：「我上下文本来就用不完，开自动摘要还导致严重的信息丢失或过时」
+        // 「即使是短文段，做摘要的小模型也会弄出一堆错误」）：
+        // **自动滚动摘要默认关闭**——与 Compaction.AUTO_DEFAULT=false 同口径（「关 = 到阈值只提示，
+        // 绝不自动改用户的历史」）。到阈值只记 blockedReason 提示可手动压缩，不自动压。
+        // 手动 /compact（force=true）不受此开关限制。
+        if (!force && !Compaction.autoEnabled()) {
+            lastCompactBlockedReason = "已到压缩阈值（约 $olderTokensAll tokens），但自动摘要默认关闭——" +
+                "需要压缩请在上下文面板手动点「压缩」"
+            return false
+        }
+        // 单次摘要输入封顶（[SUMMARY_INPUT_TOKENS]）：大窗口模型下积压可能十几万 token，
+        // 只取最旧一段，锚点前进到这段末尾，剩下的下一轮继续消化。
+        val older = summarySlice(olderAll, SUMMARY_INPUT_TOKENS) { estMessageTokens(it) }
         lastCompactBlockedReason = null
 
         // M3：effectiveTranscript 现在连 role=tool 一起进摘要输入了（那才是文件内容/搜索结果/OCR），
@@ -1189,15 +1393,25 @@ object ChatEngine {
         // "摘要每条都对，但都不带出处"是思考退化的根因（◆/planability-dsh-optimization-plan.md §A2）。
         val transcriptText = older.joinToString("\n") {
             val tag = "[#${it.id}] "
+            // 2026-12-18：原来 `take(600)` 只取开头 → 用户最新的纠正/结论（通常在结尾）
+            // 正好被切掉，摘要模型只看到半句 → 把「学到4.4」写成「学到4.5」。
+            // 改成头 + 尾都留（summaryExcerpt）。
             when (it.role) {
-                "user" -> "${tag}用户：${it.content.take(600)}"
-                "tool" -> "${tag}工具结果：${it.content.take(600)}"
-                else -> "${tag}助手：${it.content.take(600)}"
+                "user" -> "${tag}用户：${summaryExcerpt(it.content)}"
+                "tool" -> "${tag}工具结果：${summaryExcerpt(it.content)}"
+                else -> "${tag}助手：${summaryExcerpt(it.content)}"
             }
         }
         // M1：take 取的是**开头**（最旧的摘要）。摘要越长，喂给模型的越可能是几个月前的内容，
         // 而真正需要接续的是最近发生的事 —— 改成 takeLast。
-        val prev = session.memoryPrompt.takeLast(2000)
+        // 2026-12-18：状态行现在放在摘要链**最前面**（唯一权威），takeLast 会把它切掉
+        // → 摘要模型看不到"当前学到哪"，就会照着旧要点复述一遍过期进度。
+        // 所以：状态行单独带上，正文再 takeLast。
+        val prevState = lastSummaryStateLine(session.memoryPrompt)
+        val prevBody = session.memoryPrompt.lineSequence()
+            .filterNot { isSummaryStateLine(it) }.joinToString("\n").trim().takeLast(2000)
+        val prev = listOfNotNull(prevState, prevBody.takeIf { it.isNotBlank() })
+            .joinToString("\n\n")
         // v40（成本优化 1.3）：摘要调用进账本（slot="summary"）。
         // 阶段 4：压缩槽优先（可指向本机 llama.cpp 的 OpenAI 兼容端点，token 成本归零），
         // 失败回退 worker 一次——本地模型不可用不能把摘要整条弄丢（ref-cost-study §7 阶段 4 硬要求）。
@@ -1208,9 +1422,7 @@ object ChatEngine {
         // 各自按 baseUrl+modelName 去重，前一个失败就换下一个。
         val fallback = AiClient.summaryFallback(primary)
         val cloudMain = AiClient.config
-        val sysPrompt = "你是对话摘要助手。把对话历史压缩为不超过 200 字的中文要点摘要：保留关键事实、用户偏好、已做的决定、未完成事项与日期。" +
-            "每条要点末尾标注它依据的来源消息编号，格式如（#123）或（#123-#127），只标确实依据了的编号，没有依据的不标。" +
-            "直接输出摘要正文，不要解释。"
+        val sysPrompt = ROLLING_SUMMARY_SYS_PROMPT
         val userPrompt = (if (prev.isNotBlank()) "已有摘要：\n$prev\n\n" else "") + "新增对话：\n$transcriptText"
         var usedModel = primary.modelName
         // v53：压缩中指示——**只在模型调用这一段亮**（这是真正耗时的部分，几十秒级）。
@@ -1264,7 +1476,11 @@ object ChatEngine {
         val now = AppTime.now()
         // v45（A2 门牌）：块头带保底范围指针 #首-#尾——模型逐条标注是"尽力"，这一行是"保证"：
         // 任何时候都能由 compact_markers 的锚点回查这段摘要盖住了哪些原文。
-        val appended = "[${now.monthValue}/${now.dayOfMonth} #${older.first().id}-${older.last().id}] $summary"
+        // 2026-12-18：块头**单独一行**；摘要正文先做一次归一（normalizeSummaryState）——
+        // 摘要模型不一定把【当前状态】写在首行，甚至可能挤在要点中间，
+        // 归一后它一定在第一行，合并时才能替换旧状态行。
+        val summaryNorm = normalizeSummaryState(summary)
+        val appended = "[${now.monthValue}/${now.dayOfMonth} #${older.first().id}-${older.last().id}]\n$summaryNorm"
         // M2：调用 AI 是秒级的，这段时间里可能有**另一条**摘要路径也在跑
         // （轮尾这一条 vs 用户点 /compact 的 force 那一条）。原实现用调用前的
         // `prev` 和调用前的 `transcript.size` 回写，会出现两种事故：
@@ -1348,10 +1564,13 @@ object ChatEngine {
 
         val transcriptText = older.joinToString("\n") {
             val tag = "[#${it.id}] "
+            // 2026-12-18：原来 `take(600)` 只取开头 → 用户最新的纠正/结论（通常在结尾）
+            // 正好被切掉，摘要模型只看到半句 → 把「学到4.4」写成「学到4.5」。
+            // 改成头 + 尾都留（summaryExcerpt）。
             when (it.role) {
-                "user" -> "${tag}用户：${it.content.take(600)}"
-                "tool" -> "${tag}工具结果：${it.content.take(600)}"
-                else -> "${tag}助手：${it.content.take(600)}"
+                "user" -> "${tag}用户：${summaryExcerpt(it.content)}"
+                "tool" -> "${tag}工具结果：${summaryExcerpt(it.content)}"
+                else -> "${tag}助手：${summaryExcerpt(it.content)}"
             }
         }
         val asked = askSummaryModel(sessionId, transcriptText, modelOverride)
@@ -1402,9 +1621,7 @@ object ChatEngine {
         // 2026-11-15：三级链（同 summarizeNow），本地失败→云端兜底
         val fallback = AiClient.summaryFallback(primary)
         val cloudMain = AiClient.config
-        val sysPrompt = "你是对话摘要助手。把对话历史压缩为不超过 200 字的中文要点摘要：保留关键事实、用户偏好、已做的决定、未完成事项与日期。" +
-            "每条要点末尾标注它依据的来源消息编号，格式如（#123）或（#123-#127），只标确实依据了的编号，没有依据的不标。" +
-            "直接输出摘要正文，不要解释。"
+        val sysPrompt = RANGE_SUMMARY_SYS_PROMPT
         var usedModel = primary.modelName
         val chain = LinkedHashMap<String, ModelConfig>()
         fun key(c: ModelConfig) = c.baseUrl + "|" + c.modelName
@@ -1412,21 +1629,46 @@ object ChatEngine {
         chain[key(fallback)] = fallback
         chain[key(cloudMain)] = cloudMain
         var reply: AiClient.ChatReply? = null
+        var parsed: String? = null
+        var rejectedCount = 0
         for (cfg in chain.values) {
             usedModel = cfg.modelName
             reply = runCatching {
                 AiClient.chatWithCounted(cfg, sysPrompt, transcriptText, 0.2)
             }.getOrNull()
-            if (reply != null) break
+            if (reply == null) continue // 调用失败→下一个模型（原行为）
+            // 2026-12-23 结构性根治（取代 12-22 的正则质量门）：
+            // ① 正向契约——必须是合法 JSON 且四字段齐备，转录在结构上过不了解析；
+            // ② 直接度量——逐字复制占比 >= 0.5 判为转录（与格式无关）。
+            // 两道都不判长度（用户拍板：大段讲解的摘要可以很长）。
+            val text = reply.text
+            val summary = parseRangeSummary(text)
+            if (summary == null) {
+                android.util.Log.w("RangeSummary", "拒绝 ${cfg.modelName}：不是合法 JSON 契约（${text.length} 字），继续 fallback")
+                rejectedCount++
+                reply = null
+                continue
+            }
+            if (isVerbatimTranscript(summary, transcriptText)) {
+                android.util.Log.w("RangeSummary", "拒绝 ${cfg.modelName}：逐字复制占比过高（${verbatimCopyRatio(summary, transcriptText)}），继续 fallback")
+                rejectedCount++
+                reply = null
+                continue
+            }
+            parsed = summary
+            break
         }
-        if (reply == null) return null
+        if (reply == null || parsed == null) {
+            if (rejectedCount > 0) {
+                android.util.Log.e("RangeSummary", "所有模型输出均不合格（$rejectedCount 次拒绝），拒绝落库垃圾摘要")
+            }
+            return null
+        }
         ContextEngine.appendUsage(
             sessionId, "summary", usedModel,
             reply.tokensIn, reply.tokensOut, reply.cachedTokens, reply.durationMs
         )
-        val summary = reply.text.trim()
-        if (summary.isBlank()) return null
-        return summary to usedModel
+        return parsed to usedModel
     }
 
     /** v47：按"下一轮真会发出去的载荷"重算 ctxTokens（原 M7 块，区间压缩也要刷面板数字）。 */

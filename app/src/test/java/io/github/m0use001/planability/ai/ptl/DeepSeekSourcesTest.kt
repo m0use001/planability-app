@@ -29,7 +29,7 @@ class DeepSeekSourcesTest {
     @Test
     fun `来源附正文且无来源零变化`() {
         val e = read("ai/ChatEngine.kt")
-        assertTrue("来源没附到正文", e.contains("roundContent + sourcesBlock"))
+        assertTrue("来源没附到正文", e.contains("finalRoundContent + sourcesBlock"))
         assertTrue("无来源时应为空串", e.contains("if (serverSources.isNotEmpty())"))
         val s = read("ai/AiStream.kt")
         assertTrue("空来源不该发事件", s.contains("if (!serverSources.isEmpty)"))

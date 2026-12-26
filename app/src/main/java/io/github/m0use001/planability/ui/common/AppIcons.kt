@@ -55,7 +55,6 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sensors
-import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.SmartToy
@@ -281,9 +280,6 @@ object AppIcons {
 
         /** 信息获取·提纯：**Sensors 只表"信息域"**，不再兼职自动化/技能 */
         val Capture: ImageVector = Icons.Rounded.Sensors
-
-        /** AI 能力体检（2026-11-05）：听诊器语义——"查这个系统哪里不对" */
-        val Health: ImageVector = Icons.Rounded.MonitorHeart
 
         /** 文件库入口（与底部「文件」tab、文件叶同形：都是"文件"） */
         val FileLibrary: ImageVector = Icons.Rounded.InsertDriveFile

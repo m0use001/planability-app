@@ -71,10 +71,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
+ * 把当天分钟数吸附到绝对网格（**纯函数**，可单测）。
+ *
+ * [step]≤0 = 关闭吸附，原样返回（用户可在更多设置关掉 5 分钟吸附）；
+ * 否则 round(raw/step)*step（绝对网格，尾数相位被吃掉——2026-12-20「多 5 分钟」根修同口径）。
+ */
+internal fun snapMinute(rawMinute: Long, step: Int): Long {
+    if (step <= 0) return rawMinute
+    val s = step.toLong()
+    val rem = (rawMinute % s + s) % s
+    return rawMinute - rem + if (rem * 2 >= s) s else 0L
+}
+
+/**
  * v73（2026-11-21 用户：3天/周视图直接拖块改时间，不改时长）拖动落点计算——**纯函数**。
  *
  * 手指位移（dp）→ 新起止时刻（epoch ms）：
- *  · 竖向：`deltaYDp / hourDp` 小时 → 吸附到 15 分钟刻度（40dp/小时下 15min=10dp，跟手且边界清晰）；
+ *  · 竖向：`deltaYDp / hourDp` 小时 → 吸附到 [snapStep] 分钟网格（2026-12-21 起默认 5，可关）；
  *  · 横向：`deltaXDp / dayColWidthDp` 四舍五入 = 跨了几天（可负）；
  *  · 时长 `(origEndMs - origStartMs)` 毫秒**原样保留**——只平移，不改长度（用户明确要求）；
  *  · 越界钳制：start 不早于当天 0:00，end 不晚于当天 24:00（钳 start，时长仍不变）。
@@ -88,15 +101,17 @@ internal fun computeDropMillis(
     deltaYDp: Float,
     dayColWidthDp: Float,
     hourDp: Float,
-    zone: ZoneId
+    zone: ZoneId,
+    snapStep: Int = 5,
 ): Pair<Long, Long> {
     val durationMs = (origEndMs - origStartMs).coerceAtLeast(0)
-    val deltaMin = Math.round(deltaYDp / hourDp * 60f / 15f) * 15L
+    val deltaMin = Math.round(deltaYDp / hourDp * 60f).toLong()
     val deltaDays = Math.round(deltaXDp / dayColWidthDp)
     val orig = java.time.Instant.ofEpochMilli(origStartMs).atZone(zone)
     // 时间分量钳在 [0, 1440-duration]，保证整块落在一天内（跨日不切割）
     val durMin = (durationMs / 60000L).coerceAtLeast(0)
-    val minuteOfDay = (orig.hour * 60 + orig.minute + deltaMin)
+    val rawMinute = orig.hour * 60 + orig.minute + deltaMin
+    val minuteOfDay = snapMinute(rawMinute, snapStep)
         .coerceIn(0L, (24L * 60 - durMin).coerceAtLeast(0L))
     val newStart = orig.toLocalDate()
         .plusDays(deltaDays.toLong())
@@ -809,11 +824,12 @@ private fun MultiDayTimeline(
                                                         // 语义全 app 唯一）——真挪动了 = 一次写库完成 →
                                                         // Success（DOUBLE，与保存/打卡成功同语义）；
                                                         // 吸附回原点（没动）= 放回原状 → Tap（中性轻点）。
-                                                        val (ns, ne) = computeDropMillis(
-                                                            st.origStartMs, st.origEndMs,
-                                                            st.deltaXDp, st.deltaYDp,
-                                                            dayColWidth.value, DAY_COL_HOUR_DP.toFloat(), AppTime.zone
-                                                        )
+                                                                val (ns, ne) = computeDropMillis(
+                                                                    st.origStartMs, st.origEndMs,
+                                                                    st.deltaXDp, st.deltaYDp,
+                                                                    dayColWidth.value, DAY_COL_HOUR_DP.toFloat(), AppTime.zone,
+                                                                    snapStep = if (planSettings.dragSnap5Min) 5 else 0
+                                                                )
                                                         val moved = ns != st.origStartMs || ne != st.origEndMs
                                                         haptics.perform(
                                                             if (moved) HapticEngine.Kind.Success else HapticEngine.Kind.Tap
@@ -890,8 +906,11 @@ private fun MultiDayTimeline(
                 run {
                     val durMin = ((ds.origEndMs - ds.origStartMs) / 60000L).toInt().coerceAtLeast(0)
                     val origStartMin = Math.round(ds.origTopDp / DAY_COL_HOUR_DP * 60f)
-                    val deltaMin = Math.round(ds.deltaYDp / DAY_COL_HOUR_DP * 60f / 15f) * 15
-                    val snapStart = (origStartMin + deltaMin)
+                    // 原始位移 → 当天分钟 → 整体吸附（与 computeDropMillis 同一 snapMinute 纯函数，
+                    // 2026-12-21 起默认 5 分钟、可在更多设置关）
+                    val deltaMin = Math.round(ds.deltaYDp / DAY_COL_HOUR_DP * 60f)
+                    val rawMinute = origStartMin + deltaMin
+                    val snapStart = snapMinute(rawMinute.toLong(), if (planSettings.dragSnap5Min) 5 else 0).toInt()
                         .coerceIn(0, (24 * 60 - durMin).coerceAtLeast(0))
                     val targetDay = (ds.origDayIndex + Math.round(ds.deltaXDp / dayColWidth.value))
                         .toInt().coerceIn(0, days.lastIndex)
@@ -946,10 +965,11 @@ private fun MultiDayTimeline(
  * 没动（吸附回原点）就不写库。日程跨天 = start/end 同平移；待办跨天还要同步 date dayKey。
  */
 private suspend fun commitDrop(st: CalDragState, dayColWidthDp: Float) {
+    val snapStep = if (Graph.settings.snapshot.value.dragSnap5Min) 5 else 0
     val (ns, ne) = computeDropMillis(
         st.origStartMs, st.origEndMs,
         st.deltaXDp, st.deltaYDp,
-        dayColWidthDp, DAY_COL_HOUR_DP.toFloat(), AppTime.zone
+        dayColWidthDp, DAY_COL_HOUR_DP.toFloat(), AppTime.zone, snapStep = snapStep
     )
     if (ns == st.origStartMs && ne == st.origEndMs) return
     runCatching {

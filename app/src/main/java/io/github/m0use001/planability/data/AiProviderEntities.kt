@@ -254,47 +254,75 @@ class AiProviderRepo(
         android.util.Log.e("AiProviderRepo", "seeded providers at $now")
     }
 
-    // ---------- v19.51 供应商目录：DeepSeek / NVIDIA NIM ----------
+    // ---------- 供应商目录：TokenHub（聊天模型）/ DeepSeek（仅云工具）/ NVIDIA NIM ----------
 
     /**
-     * 按本机 local.properties 里的 key 播种两个 OpenAI 兼容供应商。
+     * 按本机 local.properties 里的 key 播种 OpenAI 兼容供应商。
      *
      * ## 为什么单独一个函数而不是塞进 seedIfNeeded
      * - `seedIfNeeded` 只在整个库为空时跑一次（迁移种子），语义是"初始化"；
-     * - 这两个是**可选项**：用户可能只配了一个 key，也可能之后改主意把自己建的删了。
+     * - 这些是**可选项**：用户可能只配了一个 key，也可能之后改主意把自己建的删了。
      *   所以判据是"baseUrl 已存在就跳过"，而不是"表空不空"——这样反复调用安全，
      *   用户手动删掉后下次启动也不会又被塞回来（除非 key 还在，这是预期：key 在就说明想用）。
      *
      * ## key 从哪来
-     * `BuildConfig.DEEPSEEK_KEY` / `BuildConfig.NVIDIA_KEY`，由 app/build.gradle.kts 从
-     * `local.properties` 读（已 .gitignore，不进仓库）。空串 = 没配 = 跳过该供应商。
+     * `BuildConfig.TOKENHUB_KEY` / `BuildConfig.DEEPSEEK_KEY` / `BuildConfig.NVIDIA_KEY`，
+     * 由 app/build.gradle.kts 从 `local.properties` 读（已 .gitignore，不进仓库）。
+     * 空串 = 没配 = 跳过该供应商。
      *
      * ## 模型列表
-     * DeepSeek 官方就两款（chat / reasoner），直接写死；
-     * NVIDIA 的模型 catalog 太大且常变，**只建供应商不建模型**，
-     * 由用户在「模型与智能体」里点「扫描模型」拉取（见 AiClient.fetchModels）。
+     * 2026-12-25 用户定调：**DeepSeek 不再作为聊天模型供应商**，只保留已启用的供应商行
+     * 供 [io.github.m0use001.planability.ai.ptl.DeepSeekCloud] 的云搜索/抓取/OCR 三通道取 key
+     * （`configByBaseUrlHint` 要求 `enabled=true`）；该供应商下的聊天模型全部禁用、不再播种。
+     * 聊天模型改用腾讯云 TokenHub 9 款；NVIDIA 的 catalog 太大且常变，只建供应商不建模型。
      */
-    suspend fun ensureCatalogProviders(deepseekKey: String, nvidiaKey: String, amdKey: String = "") {
+    suspend fun ensureCatalogProviders(
+        tokenhubKey: String, deepseekKey: String, nvidiaKey: String, amdKey: String = ""
+    ) {
         val existing = providerDao.all()
         fun has(base: String) = existing.any { it.baseUrl.trimEnd('/') == base }
 
-        if (deepseekKey.isNotBlank() && !has("https://api.deepseek.com")) {
+        // 2026-12-25：DeepSeek 仅作云工具三通道的 key 来源——供应商行保留且保持 enabled，
+        // 但所有聊天模型禁用（已装机的旧模型一并禁用），用户不再用它聊天。
+        val dsProvider = existing.firstOrNull { it.baseUrl.trimEnd('/') == "https://api.deepseek.com" }
+            ?: if (deepseekKey.isNotBlank()) {
+                val id = providerDao.insert(
+                    AiProvider(
+                        name = "DeepSeek（云工具专用）", iconKey = "science",
+                        baseUrl = "https://api.deepseek.com",
+                        apiFormat = "openai", apiKey = sealKey(deepseekKey.trim()),
+                        authStyle = AUTH_BEARER, enabled = true, builtin = true, sort = 9
+                    )
+                )
+                providerDao.byId(id)
+            } else null
+        if (dsProvider != null) {
+            modelDao.ofProvider(dsProvider.id)
+                .filter { it.enabled }
+                .forEach { modelDao.update(it.copy(enabled = false)) }
+        }
+
+        if (tokenhubKey.isNotBlank() && !has("https://tokenhub.tencentmaas.com/v1")) {
             val id = providerDao.insert(
                 AiProvider(
-                    name = "DeepSeek", iconKey = "science",
-                    baseUrl = "https://api.deepseek.com",
-                    apiFormat = "openai", apiKey = sealKey(deepseekKey.trim()),
+                    name = "腾讯云 TokenHub", iconKey = "cloud",
+                    baseUrl = "https://tokenhub.tencentmaas.com/v1",
+                    apiFormat = "openai", apiKey = sealKey(tokenhubKey.trim()),
                     authStyle = AUTH_BEARER, enabled = true, builtin = true, sort = 2
                 )
             )
-            // 模型名**用官方 /models 的真实返回**（sk-key 在 2026-10-18 实测返回这两个）：
-            //   deepseek-flash / deepseek-v4-pro
-            // 之前写的 deepseek-chat / deepseek-reasoner 是旧版命名，现在会 400
-            // （"Model does not exist"）——那种错在真机上表现为"能连上但一发消息就报错"，
-            //  比连不上更难排查。写死后仍可用「扫描模型」拉最新清单。
-            modelDao.insert(AiModel(providerId = id, name = "deepseek-flash", tags = "快速", enabled = true))
-            modelDao.insert(AiModel(providerId = id, name = "deepseek-v4-pro", tags = "旗舰", enabled = true))
-            android.util.Log.i("AiProviderRepo", "seeded DeepSeek provider")
+            // 模型名同步 zcode provider_config.json 的 tokenhub.modelOrder（9 个，1M 上下文）
+            val models = listOf(
+                "hy4-flash" to "快速", "hy4" to "旗舰",
+                "glm-5.4" to "旗舰", "glm-5.3-flash" to "快速",
+                "deepseek-v4.1-flash-1214" to "快速", "kimi-k3.1-pro" to "旗舰",
+                "minimax-m3.1-flash" to "快速", "step-5" to "旗舰",
+                "mimo-v2.6-flash" to "快速"
+            )
+            models.forEach { (name, tags) ->
+                modelDao.insert(AiModel(providerId = id, name = name, tags = tags, enabled = true))
+            }
+            android.util.Log.i("AiProviderRepo", "seeded TokenHub provider (${models.size} models)")
         }
 
         if (nvidiaKey.isNotBlank() && !has("https://integrate.api.nvidia.com/v1")) {

@@ -22,7 +22,7 @@ class PlanHabitGuardTest {
         val ver = Regex("version = (\\d+)").find(db)?.groupValues?.get(1)?.toIntOrNull()
         assertTrue("版本必须 ≥60（实际 $ver）", ver != null && ver >= 60)
         assertTrue("迁移体丢了", db.contains("MIGRATION_59_60"))
-        assertTrue("迁移没登记", db.contains(", MIGRATION_59_60)"))
+        assertTrue("迁移没登记", db.contains(", MIGRATION_59_60, MIGRATION_60_61)"))
         assertTrue("todos 必须加 habitKey", db.contains("ADD COLUMN `habitKey` TEXT NOT NULL DEFAULT ''"))
         val entities = source("shared/src/jvmShared/kotlin/io/github/m0use001/planability/data/PlanEntities.kt")
         assertTrue("Todo 实体必须有 habitKey 字段", entities.contains("val habitKey: String = \"\""))

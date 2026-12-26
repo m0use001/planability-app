@@ -160,3 +160,10 @@
 # 只被单测/仪器化测试引用，主代码不引用 → 主包 R8 裁掉 → B 门 ClassNotFound。
 # 同族第三只，按类点名（字段清单是门的本体，成员全保）。
 -keep class io.github.m0use001.planability.shared.DumpContract { *; }
+# 2026-12-18 公式预热记忆门（WarmUpCostProbeTest）：resetWarmMemoForTest 只被
+# 仪器化测试引用、主代码不引用 → 主包 R8 裁掉 → 测试包 NoSuchMethodError
+# （与本文件上面几则同族：DumpContract / InfiniteAnimationPolicy$DefaultImpls）。
+# 按函数点名保留，不整包 keep。
+-keepclassmembers class io.github.m0use001.planability.ui.notes.MarkdownMathKt {
+    public static void resetWarmMemoForTest();
+}

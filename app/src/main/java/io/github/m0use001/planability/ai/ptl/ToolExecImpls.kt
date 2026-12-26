@@ -468,14 +468,23 @@ object ToolExecImpls {
      * 只会让模型看到一句"解析失败"，它既不知道是格式不支持还是文件坏了，也就给不出
      * 有用的替代方案（换 PDF/截图/电脑另存），用户只能干瞪眼。
      */
-    internal fun parseDocText(f: File, sessionId: Long = 0L): String {
+    internal fun parseDocText(f: File, sessionId: Long = 0L, pageFrom: Int = 0, pageTo: Int = 0): String {
         val ext = f.extension.lowercase()
         val text = runCatching {
             // v56.4（2026-11-14 用户：「AI 读文件改成优先走云端」，针对在用的 DeepSeek 系列模型）：
             // pdf/doc/docx/ppt/pptx 先交 DeepSeek 文件解析（支持这五种格式、按页出文本，
             // 1.5 元/千页；扫描件/手写/公式排版比端侧小模型强）。不可用/失败/超预算/非 DeepSeek
             // 模型 → 返回 null，直接落到下面的端侧链，行为与上云前完全一致。
-            cloudDocFirst(f, sessionId) ?: when (ext) {
+            //
+            // 2026-12-17 用户「叫 AI 读几页，结果解析了 4 分钟」：**指定页范围时不过云**。
+            // 云端解析是整份上传+整份解析（40MB 以内都传），要 4 分钟；用户只想看几页时，
+            // 端侧按页抽是秒级。页范围只对 PDF 有意义（其他格式无页概念），
+            // 所以非 PDF 或未指定页范围时行为完全不变。
+            // 2026-12-17：**页范围时不过云**（云端是整份上传+整份解析，是「读几页等 4 分钟」的主因）。
+            // 非 PDF 或未指定页范围时，行为与之前完全一致（仍先试云端）。
+            val cloud = if (ext == "pdf" && pageFrom > 0) null
+            else cloudDocFirst(f, sessionId)
+            cloud ?: when (ext) {
                 "pptx" -> io.github.m0use001.planability.ai.office.OfficeText.fromPptx(f, withIndex = true)
                 "ppt" -> io.github.m0use001.planability.ai.office.OfficeText.fromPpt(f, withIndex = true) +
                     pptSlideNotes(f, sessionId)
@@ -524,10 +533,14 @@ object ToolExecImpls {
                         io.github.m0use001.planability.ai.office.ExportStore.dirFor(Graph.appContext, sessionId)
                     }
                     val snapDir = java.io.File(exportRoot, f.nameWithoutExtension + ".pages")
-                    val t = io.github.m0use001.planability.ai.office.PoiDocumentReader.readPdfText(f)
+                    // 2026-12-17：**页范围贯穿**。指定页范围时只抽那几页（文字层走 PDFBox
+                    // 按页、扫描件走 OCR 按页），不再整本抽——这是「读几页却等 4 分钟」的根修。
+                    val t = io.github.m0use001.planability.ai.office.PoiDocumentReader.readPdfText(
+                        f, pageFrom = pageFrom, pageTo = pageTo
+                    )
                         ?: kotlinx.coroutines.runBlocking {
                             io.github.m0use001.planability.ai.office.PoiDocumentReader.readPdfByOcr(
-                                Graph.appContext, f, snapDir
+                                Graph.appContext, f, snapDir, pageFrom = pageFrom, pageTo = pageTo
                             ) { ctx, uri -> io.github.m0use001.planability.ai.ptl.DeepSeekCloud.recognizeEnhanced(ctx, uri, sessionId) }
                         }
                     if (t == null)
@@ -633,7 +646,15 @@ object ToolExecImpls {
         )
         // docx/pptx 额外带编号（[P1] / [第 N 页]）：改稿要按段/按页定位，
         // 模型得能明确指认"第 3 段"，只给纯文本它只能猜位置，一改就错位
-        val text = parseDocText(f, sessionId)
+        //
+        // 2026-12-17 用户「叫 AI 读几页，结果解析了 4 分钟」：**按页读**。
+        // 原来只有 offset/limit（字符窗口），而**解析在窗口之前**——模型说「读第 30 页」，
+        // 实际仍要把整本 PDF 抽完（≤400 页文字层 + 整本上云 + 24 页快照渲染），
+        // 大文件上光解析就 4 分钟。现在支持 page/pageTo 参数：PDF 只抽那几页，
+        // 且指定页范围时不过云（云端是整份上传+整份解析）。
+        val pageFrom = a.optInt("page", 0)
+        val pageTo = a.optInt("pageTo", 0)
+        val text = parseDocText(f, sessionId, pageFrom = pageFrom, pageTo = pageTo)
         if (text.isBlank()) return ToolExecResult.fail("解析 " + f.name + " 失败")
         // 2026-11-05 分页：长文档（PDF/长篇 docx）同样只能看到前 1.2 万字，没有续读入口
         val page = TextWindows.page(text, a.optInt("offset", 0),
@@ -803,11 +824,7 @@ object ToolExecImpls {
     suspend fun execute(sessionId: Long, name: String, a: JSONObject): ToolExecResult {
         val plan = Graph.plan
         val notes = Graph.notes
-        // ---------- 设备功能包（可选源集）的私密工具 ----------
-        // 2026-11-26 开源根治：◆ / ◆ / phone_* 的实现移入
-        // 可选源集（DeviceToolContribution），主分发链在原 when 之前委托——
-        // 公开版（未安装设备包）DeviceFeatures.tools 为 null，跳过即走原 when。
-        DeviceFeatures.tools?.execute(name, a)?.let { return it }
+        // 2026-12-22：设备功能包私密工具（phone_*/◆/◆，B3）已删
         return when (name) {
             "now" -> {
                 val n = AppTime.now()
@@ -1017,8 +1034,7 @@ object ToolExecImpls {
                 if (io.github.m0use001.planability.core.FileKinds.isBinary(rawName)) {
                     val ext = io.github.m0use001.planability.core.FileKinds.extOf(rawName)
                     return ToolExecResult.fail(
-                        "file_export 只写纯文本，不能生成 .$ext。请改用 " +
-                            (if (ext == "pptx") "file_build_deck" else "file_export_document")
+                        "file_export 只写纯文本，不能生成 .$ext。请改用 file_export_document"
                     )
                 }
                 val dir = io.github.m0use001.planability.ai.office.ExportStore.dirFor(Graph.appContext, sessionId)
@@ -1128,12 +1144,25 @@ object ToolExecImpls {
                     val head = "共 " + list.size + " 条待确认" +
                         (if (cond) "（已按条件过滤" + (if (month != null) "，month=" + month + "月" else "") + "）" else "") +
                         "，本页第 " + (offset + 1) + "-" + (offset + page.size) + " 条："
+                    // 2026-12-07 用户反馈：AI 只看得到「#1852-#1857」，没法确认哪条对应周三——
+                    // 输出行只有 title+timeText，没有备注，timeText 是「周日」这类相对描述时对不上日期。
+                    // ① 备注非空就带出来（AI 靠备注内容区分同标题草稿）；
+                    // ② timeText 能解析出具体日期就附「→ 12月13日 周三」，编号⇄日期直接对上。
                     ToolExecResult.ok(
                         head + "\n" + page.joinToString("\n") { p ->
                             val srcCn = when (p.source) { "session" -> "会话"; "manual" -> "手动"; "automation" -> "自动化"; else -> "提取" }
-                            "#" + p.id + " " + (if (p.kind == "schedule") "[日程·" else "[待办·") + srcCn + "]「" +
-                                p.title + "」 " + p.timeText +
-                                (if (p.suggestedStart > 0) " 建议" + AppTime.millisToTime(p.suggestedStart) else "")
+                            val day = PendingFilter.firstDateInText(p.timeText, today.year)
+                            val dayCn = day?.let { d ->
+                                val wk = arrayOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")[d.dayOfWeek.value - 1]
+                                "（=" + d.monthValue + "月" + d.dayOfMonth + "日 " + wk + "）"
+                            } ?: ""
+                            // 2026-12-26 用户：草稿别标成「待办/日程」，行首要读作草稿——
+                            // 否则模型把待审核内容当已存在的今日待办。类型只作「拟转」提示。
+                            "#" + p.id + " 草稿[" + srcCn + "]→拟转" +
+                                (if (p.kind == "schedule") "日程" else "待办") + "「" +
+                                p.title + "」 " + p.timeText + dayCn +
+                                (if (p.suggestedStart > 0) " 建议" + AppTime.millisToTime(p.suggestedStart) else "") +
+                                (if (p.extra.isNotBlank()) " 备注：" + p.extra.take(80) else "")
                         } +
                             (if (offset + page.size < list.size) "\n继续翻页：offset=" + (offset + page.size) else ""),
                         list.size.toString() + " 条待确认"
@@ -1159,14 +1188,23 @@ object ToolExecImpls {
                 if (exact != null && !exact.isDeleted) {
                     // 2026-11-12：精确命中也要核对有效性——recall 语义路已过滤墓碑，但按名
                     // 直查这条口子原来漏着，会把已作废条目的正文原样端给模型（无标注地当现行事实）
+                    // 2026-12-09 用户拍板收紧：作废条目**不再给正文**——「带【已作废】标注连
+                    // 正文」曾被 AI 照读当现行事实、还把墓碑当「误标」另写一条新记录（用户实录）。
+                    // 只回名字与作废事实，不给 description/body。
                     val voided = exact.supersededBy != 0L ||
                         (exact.invalidAt != 0L && exact.invalidAt <= AppTime.nowMillis())
-                    val head = if (voided) "【已作废】此条已失效（可能已被新设定取代），不要当作现行事实：\n" else ""
-                    ToolExecResult.ok(
-                        head + "【" + exact.name + "】(" + exact.type + ")\n" +
-                            exact.description.ifBlank { "" } + "\n" + exact.body.take(1200),
-                        (if (voided) "按名称命中（已作废）：" else "按名称命中：") + exact.name
-                    )
+                    if (voided) {
+                        ToolExecResult.ok(
+                            "【" + exact.name + "】此条记忆已作废（可能已被新设定取代），没有可读的现行内容。",
+                            "按名称命中（已作废，正文不给）：" + exact.name
+                        )
+                    } else {
+                        ToolExecResult.ok(
+                            "【" + exact.name + "】(" + exact.type + ")\n" +
+                                exact.description.ifBlank { "" } + "\n" + exact.body.take(1200),
+                            "按名称命中：" + exact.name
+                        )
+                    }
                 } else {
                     val hits = Graph.memories.recall(q, 5, sessionProject)
                     if (hits.isEmpty()) ToolExecResult.ok("没有相关记忆", "无命中")
@@ -1343,9 +1381,7 @@ object ToolExecImpls {
                         // 而本工具的内容格式是"每行一段"，用它写出的 .pptx 是个打不开的假货——
                         // 用户拿到文件才发现不对，比当场报错糟糕得多
                         "pptx" -> return ToolExecResult.fail(
-                            "本工具只生成 .docx / .xlsx / .csv 与纯文本，不做幻灯片。" +
-                                "要生成 PPT 请改用 file_build_deck：filename 以 .pptx 结尾，" +
-                                "slides 传结构化 JSON 数组（layout/title/blocks）。"
+                            "本工具只生成 .docx / .xlsx / .csv 与纯文本，不做幻灯片（PPT 生成能力已下线）。"
                         )
                         // 2026-10-20（用户要求「其他文件也要支持生成，包括但不限于 .md、.htm」）：
                         // 纯文本扩展名一律照写，不再报"不支持的格式"——AI 选错工具不该让用户拿不到文件。
@@ -1396,188 +1432,13 @@ object ToolExecImpls {
                     "已导出 $filename"
                 )
             }
-            "file_build_deck" -> {
-                val filename = a.optString("filename").trim()
-                if (filename.isEmpty()) return ToolExecResult.fail("文件名不能为空")
-                if (filename.contains('/') || filename.contains('\\') || filename.contains(".."))
-                    return ToolExecResult.fail("文件名不能带路径")
-                if (!filename.endsWith(".pptx", true))
-                    return ToolExecResult.fail("演示文稿文件必须以 .pptx 结尾")
-                val raw = a.optString("slides")
-                if (raw.isBlank()) return ToolExecResult.fail("slides 不能为空")
-                val arr = runCatching { org.json.JSONArray(raw) }.getOrNull()
-                    ?: return ToolExecResult.fail(
-                        "slides 必须是 JSON 数组字符串。" +
-                            "正确形如[{\"title\":\"封面\",\"layout\":\"title\"}," +
-                            "{\"title\":\"第一部分\",\"blocks\":[{\"type\":\"bullets\",\"items\":[\"要点\"]}]}]"
-                    )
-                val deck = io.github.m0use001.planability.shared.DocModel.deckFromJson(
-                    a.optString("title").ifBlank { filename.removeSuffix(".pptx") },
-                    io.github.m0use001.planability.shared.DocModel.themeFromJson(
-                        a.optJSONObject("theme") ?: runCatching { org.json.JSONObject(a.optString("theme")) }.getOrNull()
-                    ),
-                    arr
-                )
-                if (deck.slides.isEmpty())
-                    return ToolExecResult.fail("slides 解析后没有任何页面，请检查 JSON 结构")
-                val dir = io.github.m0use001.planability.ai.office.ExportStore.dirFor(Graph.appContext, sessionId)
-                val out = File(dir, filename)
-
-                // P3 混合路线：电脑开着且支持 pptx 就交给它出高保真版，否则手机端出简版。
-                // 结果里**必须说明用的是哪条路**——不说明的话用户没法判断该不该去电脑上改。
-                val pcOut = File(dir, ".pc_$filename")
-                var pcEngine: String? = if (io.github.m0use001.planability.ai.office.PcBridge.usableFor("pptx")) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        io.github.m0use001.planability.ai.office.PcBridge.render("pptx", deck, pcOut)
-                    }
-                } else null
-                // 电脑端交回的可能是**空壳**（0 页），见 pcOutputLooksHollow：
-                // 那种文件不能顶掉下面的手机端 PptxWriter 兜底，回报里也不能再说"电脑端高保真"。
-                if (pcOut.exists() && pcOut.length() > 0 && !pcOutputLooksHollow(pcOut, "pptx")) {
-                    pcOut.renameTo(out)
-                } else {
-                    pcOut.delete()
-                    pcEngine = null
-                }
-
-                var report = io.github.m0use001.planability.shared.PptxWriter.Report(0, 0, emptyList())
-                if (!out.exists()) {
-                    report = runCatching {
-                        PptxWriter.write(out, deck)
-                    }.getOrElse {
-                        return ToolExecResult.fail("生成失败：" + (it.message ?: it.javaClass.simpleName))
-                    }
-                }
-                if (!out.exists() || out.length() == 0L) return ToolExecResult.fail("写入失败")
-                ToolExecutor.registerUndoPersisted(
-                    sessionId, "删除生成的文件 " + filename, "file_export", "exports/" + filename
-                )
-
-                // 同步渲染每页快照（P1）：手机上没有能真渲染 pptx 的引擎，但排版信息我们自己
-                // 就有，画一遍 PNG 就够翻页看了。放 IO 线程，别在调用方的调度器上卡着。
-                // 快照失败**不影响 pptx 本身**——它是附属品，不能因为画不出来就让整个生成失败
-                val shots = runCatching {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        val sd = File(
-                            dir,
-                            io.github.m0use001.planability.ai.office.SlideRenderer.snapshotDirName(filename)
-                        )
-                        io.github.m0use001.planability.ai.office.SlideRenderer.renderAllToDir(deck, sd)
-                    }
-                }.getOrDefault(0)
-
-                val warn = if (report.picturesSkipped.isEmpty()) "" else
-                    "\n注意：" + report.picturesSkipped.size + " 张图没读到已跳过（" +
-                        report.picturesSkipped.joinToString("、") { it.take(40) } + "）"
-                val shotNote = if (shots > 0) "，并渲染了 $shots 页预览图" else ""
-                val via = if (pcEngine != null)
-                    "由电脑端引擎生成（$pcEngine，高保真版式）"
-                else
-                    "由手机端生成（简版式：标题/要点/表格/图片，母版与图表不支持）"
-
-                // 顺手存一份 PDF 预览：导出文件页看到同名 .pdf 就翻 PDF（真·所见即所得），
-                // 否则退回自绘快照。为什么、失败怎么办，见 pdfPreviewNote 的注释。
-                val pdfNote = pdfPreviewNote(out, "pptx")
-                ToolExecResult.ok(
-                    "已生成 exports/$filename（${deck.slides.size} 页、${out.length() / 1024} KB" +
-                        (if (report.pictures > 0) "、内嵌 ${report.pictures} 张图" else "") + "），$via。" +
-                        "在「信息 → 文件库」里可以翻页预览$shotNote$pdfNote$warn",
-                    "生成 $filename"
-                )
-            }
-            "file_edit_deck" -> {
-                val rel = a.optString("path").trim()
-                val src = resolveInnerFile(rel, sessionId) ?: return ToolExecResult.fail(
-                    "路径不合法或文件不存在：$rel（导出目录下的文件请写 exports/xxx.pptx）"
-                )
-                if (!src.name.endsWith(".pptx", true))
-                    return ToolExecResult.fail("本工具只改 .pptx。改 Word/Excel 请用别的方式重做内容")
-                val raw = a.optString("slides")
-                if (raw.isBlank()) return ToolExecResult.fail("slides 不能为空")
-                val arr = runCatching { org.json.JSONArray(raw) }.getOrNull()
-                    ?: return ToolExecResult.fail("slides 必须是 JSON 数组，每项形如 {\"pageNo\":1,\"title\":\"...\"}")
-
-                val theme = io.github.m0use001.planability.shared.DocModel.Theme()
-                val deck = runCatching {
-                    io.github.m0use001.planability.ai.office.PptxEditor.read(src)
-                }.getOrElse {
-                    // 读不懂就不改：整份重建不是编辑，那会抹掉用户的母版、动画、图表，
-                    // 而工具还报"改好了"——这是最坏的一类假成功
-                    return ToolExecResult.fail(
-                        "读不懂这个 pptx 的结构，已放弃修改（没有动原文件）。" +
-                            "原因：" + (it.message ?: it.javaClass.simpleName) + "。" +
-                            "可以请用户先用 PowerPoint/WPS 另存为「空白演示文稿」再导进来重做内容。"
-                    )
-                }
-                val byPage = HashMap<Int, org.json.JSONObject>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val p = o.optInt("pageNo", 0)
-                    if (p <= 0) return ToolExecResult.fail("每项都必须带 pageNo（从 1 开始），第 $i 项没有")
-                    byPage[p] = o
-                }
-                if (byPage.isEmpty()) return ToolExecResult.fail("没有解析出任何要改的页")
-
-                val patches = byPage.map { (pageNo, o) ->
-                    val s = io.github.m0use001.planability.shared.DocModel.slideFromJson(o)
-                    s.copy(pageNo = pageNo)
-                }
-                val outName = a.optString("out").trim()
-                    .ifEmpty { src.nameWithoutExtension + "_改.pptx" }
-                if (!outName.endsWith(".pptx", true))
-                    return ToolExecResult.fail("输出文件名必须以 .pptx 结尾")
-                if (outName.contains('/') || outName.contains('\\') || outName.contains(".."))
-                    return ToolExecResult.fail("输出文件名不能带路径")
-                val dir = io.github.m0use001.planability.ai.office.ExportStore.dirFor(Graph.appContext, sessionId)
-                val out = File(dir, outName)
-
-                val res = runCatching {
-                    io.github.m0use001.planability.ai.office.PptxEditor.apply(src, patches, out, deck)
-                }.getOrElse {
-                    return ToolExecResult.fail("改写失败：" + (it.message ?: it.javaClass.simpleName))
-                }
-                if (!out.exists() || out.length() == 0L) return ToolExecResult.fail("写入失败")
-
-                // 快照跟着重画：改了内容却留着旧预览图，预览就成了误导
-                val shots = runCatching {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        io.github.m0use001.planability.ai.office.SlideRenderer.renderAllToDir(
-                            deck.copy(slides = patches.associate { it.pageNo to it }.let { m ->
-                                deck.slides.map { m[it.pageNo] ?: it }
-                            }),
-                            File(dir, io.github.m0use001.planability.ai.office.SlideRenderer.snapshotDirName(outName))
-                        )
-                    }
-                }.getOrDefault(0)
-
-                ToolExecutor.registerUndoPersisted(
-                    sessionId, "删除改稿结果 " + outName, "file_export", "exports/" + outName
-                )
-                // 改稿结果也要有真·预览：出不了 PDF 时顺手删掉同名旧 PDF，
-                // 否则预览页会拿过期版式顶着"与文件实际版式一致"给用户看（见 pdfPreviewNote）
-                val pdfNote = pdfPreviewNote(out, "pptx")
-                val warn = buildString {
-                    if (res.failed.isNotEmpty()) {
-                        append("\n有 " + res.failed.size + " 页没改成：" + res.failed.joinToString("；"))
-                    }
-                    if (res.droppedAnimations > 0) {
-                        append("\n注意：被改的页里有 " + res.droppedAnimations +
-                            " 页带动画/切换效果，重写会丢失这部分（其余页不受影响）")
-                    }
-                }
-                ToolExecResult.ok(
-                    "已改 exports/$outName：替换了第 " + byPage.keys.sorted().joinToString("、") +
-                        " 页，其余 " + (deck.slides.size - res.changed) + " 页原样保留$warn$pdfNote",
-                    "改了 $outName 的 ${res.changed} 页"
-                )
-            }
             "file_edit_document" -> {
                 val rel = a.optString("path").trim()
                 val src = resolveInnerFile(rel, sessionId) ?: return ToolExecResult.fail(
                     "路径不合法或文件不存在：$rel（导出目录下的文件请写 exports/xxx.docx）"
                 )
                 if (!src.name.endsWith(".docx", true))
-                    return ToolExecResult.fail("本工具只改 .docx。要改幻灯片用 file_edit_deck，生成新文档用 file_export_document")
+                    return ToolExecResult.fail("本工具只改 .docx。生成新文档用 file_export_document")
                 val raw = a.optString("edits")
                 if (raw.isBlank()) return ToolExecResult.fail("edits 不能为空")
                 val arr = runCatching { org.json.JSONArray(raw) }.getOrNull()
@@ -1638,7 +1499,7 @@ object ToolExecImpls {
                 )
                 if (!src.name.endsWith(".xlsx", true))
                     return ToolExecResult.fail(
-                        "本工具只改 .xlsx。改 Word 用 file_edit_document，改 PPT 用 file_edit_deck"
+                        "本工具只改 .xlsx。改 Word 用 file_edit_document"
                     )
                 val opsRaw = a.optString("ops")
                 if (opsRaw.isBlank()) return ToolExecResult.fail("ops 不能为空")
@@ -2171,85 +2032,12 @@ object ToolExecImpls {
                     "插件 " + plugin + " " + (if (enabled) "开" else "关")
                 )
             }
-            "assistant_list" -> {
-                val all = Graph.assistants.all()
-                ToolExecResult.ok(
-                    all.joinToString("\n") { s ->
-                        s.emoji + "「" + s.name + "」" + (if (s.builtin) "（内置）" else "（自定义）") +
-                            "（编号 " + s.id + "）"
-                    },
-                    all.size.toString() + " 个智能体"
-                )
-            }
-            "assistant_create" -> {
-                val name = a.optString("name").trim()
-                val sys = a.optString("systemPrompt").trim()
-                if (name.isEmpty() || sys.isEmpty()) return ToolExecResult.fail("名称与人格不能为空")
-                val key = "custom_" + System.currentTimeMillis() / 1000
-                val id = Graph.db.assistantDao().upsert(
-                    io.github.m0use001.planability.data.Assistant(
-                        key = key, name = name, emoji = a.optString("emoji", "🤖").ifBlank { "🤖" },
-                        slogan = a.optString("slogan"), systemPrompt = sys,
-                        createdAt = AppTime.nowMillis()
-                    )
-                )
-                val undoId = id
-                ToolExecutor.registerUndo(
-                    UndoEntry(sessionId, "删除智能体「" + name + "」") { Graph.db.assistantDao().deleteCustom(undoId) }
-                )
-                ToolExecResult.ok("已创建智能体「" + name + "」（编号 " + id + "）", "已建智能体「" + name + "」")
-            }
-            "assistant_edit" -> {
-                val id = a.optLong("id", -1)
-                val old = Graph.assistants.byId(id) ?: return ToolExecResult.fail("智能体 id=" + id + " 不存在")
-                var ns = old
-                a.optString("name").takeIf { it.isNotBlank() }?.let { ns = ns.copy(name = it) }
-                a.optString("systemPrompt").takeIf { it.isNotBlank() }?.let { ns = ns.copy(systemPrompt = it) }
-                a.optString("emoji").takeIf { it.isNotBlank() }?.let { ns = ns.copy(emoji = it) }
-                a.optString("slogan").takeIf { it.isNotBlank() }?.let { ns = ns.copy(slogan = it) }
-                Graph.db.assistantDao().upsert(ns)
-                ToolExecResult.ok("已修改智能体「" + ns.name + "」（编号 " + id + "）", "已改智能体「" + ns.name + "」")
-            }
-            "assistant_delete" -> {
-                val id = a.optLong("id", -1)
-                val old = Graph.assistants.byId(id) ?: return ToolExecResult.fail("智能体 id=" + id + " 不存在")
-                if (old.builtin) return ToolExecResult.fail("内置智能体不可删除")
-                Graph.db.assistantDao().deleteCustom(id)
-                ToolExecResult.ok("已删除智能体「" + old.name + "」", "已删智能体「" + old.name + "」")
-            }
-            "mcp_list" -> {
-                val all = io.github.m0use001.planability.ai.mcp.McpRepo.all()
-                if (all.isEmpty()) ToolExecResult.ok("还没有配置 MCP 服务器（信息页-自动化-MCP 里添加，或让我用 mcp_connect 接入）", "无 MCP")
-                else ToolExecResult.ok(
-                    all.joinToString("\n") { s -> "「" + s.name + "」 " + s.url + " · " + (if (s.enabled) "启用" else "停用") },
-                    all.size.toString() + " 个 MCP 服务器"
-                )
-            }
-            "mcp_connect" -> {
-                val name = a.optString("name").trim()
-                val url = a.optString("url").trim()
-                if (name.isEmpty() || url.isEmpty()) return ToolExecResult.fail("名称与 URL 不能为空")
-                val old = io.github.m0use001.planability.ai.mcp.McpRepo.all().firstOrNull { it.name == name }
-                val server = io.github.m0use001.planability.ai.mcp.McpServer(
-                    id = old?.id ?: 0, name = name, url = url, headersJson = a.optString("headers"), enabled = true
-                )
-                io.github.m0use001.planability.ai.mcp.McpRepo.save(server)
-                val count = runCatching { io.github.m0use001.planability.ai.mcp.McpClient.listTools(server).size }.getOrDefault(-1)
-                ToolExecResult.ok(
-                    "已保存 MCP 服务器「" + name + "」" + (if (count >= 0) "，连接成功，" + count + " 个工具已注入对话" else "（连接测试未通过，请检查 URL 或稍后重试）"),
-                    "MCP「" + name + "」已接入"
-                )
-            }
-            "mcp_disconnect" -> {
-                val name = a.optString("name").trim()
-                val old = io.github.m0use001.planability.ai.mcp.McpRepo.all().firstOrNull { it.name == name }
-                    ?: return ToolExecResult.fail("MCP 服务器「" + name + "」不存在")
-                io.github.m0use001.planability.ai.mcp.McpRepo.delete(old.id)
-                ToolExecResult.ok("已移除 MCP 服务器「" + name + "」", "MCP「" + name + "」已移除")
-            }
             // ---------- v12：文件库 ----------
             "file_library_list" -> {
                 val projName = a.optString("project").trim()
+                // 2026-12-16：按名字过滤（◆ 实录：模型全量列了 38 次、每次 22–36KB，
+                // 然后自己说「文件库太长读不了文件」）。有 query 就别拉整棵树。
+                val listQuery = a.optString("query").trim()
                 val projects = Graph.projects.all()
                 val pid: Long? = when {
                     projName.isEmpty() -> null
@@ -2267,6 +2055,14 @@ object ToolExecImpls {
                 // 改用 ProjectFileRepo.tree 递归列出；目录/文件都标相对路径，
                 // 二进制文件标"二进制"而不是误导性的"0 字"。read/write/delete 同步支持子路径。
                 val lines = StringBuilder()
+                // 2026-12-10 OOM 根修（微积分◆ 实录）：树形列举**没有输出上限**，
+                // 且把 exports 下每个 .pages/ 快照目录的十几张 PNG 逐张列出——
+                // 该会话里本工具被打了 38 次、每次 22–36KB，仅目录树就灌进历史 ~850KB，
+                // 旧轮次全被上下文预算挤出（AI「失忆」）、打开上下文/发送设置面板直接 OOM 闪退。
+                // 修法：① 行数上限（超出给收窄指引）；② .pages/ 快照目录折叠成一行。
+                var emitted = 0
+                val emitCap = 160
+                var truncated = false
                 suspend fun sizeLabel(f: io.github.m0use001.planability.data.ProjectFile): String =
                     if (f.kind == "binary") "二进制" else f.size.toString() + " 字"
                 suspend fun rel(f: io.github.m0use001.planability.data.ProjectFile): String =
@@ -2274,13 +2070,42 @@ object ToolExecImpls {
                 suspend fun emit(pid: Long, label: String) {
                     val nodes = io.github.m0use001.planability.data.ProjectFileRepo.tree(pid)
                     lines.appendLine("【" + label + "】" + (if (nodes.isEmpty()) "无" else ""))
-                    nodes.forEach { n ->
-                        val indent = "  ".repeat(n.depth + 1)
+                    // 2026-12-17 用户实报根修：**过滤口径统一**。
+                    // 原来目录剪枝只看**目录自己的名字**、文件过滤看**完整相对路径**——
+                    // 两套口径。用户要 `资料/Chp7/…`：顶层目录 `项目文件` 名字不含 "Chp7"
+                    // → 整棵子树被剪 → Chp7 下的文件永远列不出来 → 模型以为文件不存在，
+                    // 转去猜别的绝对路径 → 读不到 → 对用户说「文件工具没挂上」。
+                    // 现在：目录**不剪枝**，只保留「子树里有命中文件」的目录（父目录链完整）。
+                    val entries = nodes.map { n ->
                         when (n) {
                             is io.github.m0use001.planability.data.ProjectFileRepo.Node.Dir ->
-                                lines.appendLine(indent + n.name + "/ （" + n.childCount + " 项）")
+                                FileLibraryQuery.LibEntry(
+                                    depth = n.depth, isDir = true, name = n.name,
+                                    relPath = n.path, childCount = n.childCount,
+                                )
                             is io.github.m0use001.planability.data.ProjectFileRepo.Node.File ->
-                                lines.appendLine(indent + rel(n.f) + " · " + sizeLabel(n.f))
+                                FileLibraryQuery.LibEntry(
+                                    depth = n.depth, isDir = false, name = n.f.name,
+                                    relPath = rel(n.f), sizeLabel = sizeLabel(n.f),
+                                )
+                        }
+                    }
+                    val kept = FileLibraryQuery.filterLibEntries(entries, listQuery)
+                    kept.forEach { e ->
+                        if (emitted >= emitCap) { truncated = true; return }
+                        val indent = "  ".repeat(e.depth + 1)
+                        if (e.isDir) {
+                            // 逐页快照目录对模型只有"有 N 页快照"一个事实有用，逐张 PNG 纯烧上下文
+                            if (e.name.endsWith(".pages")) {
+                                lines.appendLine(indent + e.name + "/（逐页快照目录，" + e.childCount + " 张，路径即可，勿逐张列出）")
+                                emitted++
+                            } else {
+                                lines.appendLine(indent + e.name + "/ （" + e.childCount + " 项）")
+                                emitted++
+                            }
+                        } else {
+                            lines.appendLine(indent + e.relPath + " · " + e.sizeLabel)
+                            emitted++
                         }
                     }
                 }
@@ -2299,6 +2124,10 @@ object ToolExecImpls {
                     val p = projects.first { it.id == pid }
                     emit(p.id, p.name)
                 }
+                if (truncated) lines.appendLine(
+                    "…（清单已在 " + emitCap + " 行截断——**别再全量列**：用 file_library_list(query=关键词) 过滤，" +
+                        "或直接按名读）"
+                )
                 ToolExecResult.ok(lines.toString().trim(), "文件库清单")
             }
             "file_library_read" -> {
@@ -2339,7 +2168,14 @@ object ToolExecImpls {
                     if (u != null && u.exists() && u.isFile) {
                         val e = u.extension.lowercase()
                         if (e in DOC_EXTS) {
-                            val docText = runCatching { parseDocText(u) }.getOrDefault("")
+                            // 2026-12-17：**页范围贯穿**（与 file_read_document 同款参数）
+                            val docText = runCatching {
+                                parseDocText(
+                                    u,
+                                    pageFrom = a.optInt("page", 0),
+                                    pageTo = a.optInt("pageTo", 0),
+                                )
+                            }.getOrDefault("")
                             if (docText.isNotBlank()) {
                                 val page = TextWindows.page(docText, a.optInt("offset", 0),
                                     a.optInt("limit", TextWindows.DEFAULT_LIMIT))
@@ -2359,9 +2195,35 @@ object ToolExecImpls {
                             "「" + u.name + "」是空的或二进制，请改用 file_read_document(path=" + name + ")"
                         )
                     }
+                    // 2026-12-16（◆ 微积分实录）：模型猜了两次文件名（Chp7 /
+                    // 项目文件/Chp7.pptx）都被拒后，改口说「文件库太长读不了文件」——
+                    // 把「不存在」曲解成「太长」。这里把**最接近的真实文件名**直接给它，
+                    // 并明说「不存在 ≠ 太长」；它拿到真名就能重读，不必再猜。
+                    // 候选池必须与查找范围一致（当前会话项目 + 全局）——
+                    // 真机第一版把**所有项目**都算进去，结果在微积分会话里给了一堆线代文件。
+                    val scopeForCandidates = memoryScopeOf(sessionId)
+                    val candidateProjects = when {
+                        scopeForCandidates > 0L -> projects.filter { it.id == scopeForCandidates }
+                        scopeForCandidates < 0L -> projects
+                        else -> emptyList()
+                    }
+                    val pool = (io.github.m0use001.planability.data.ProjectFileRepo.tree(0L) +
+                        candidateProjects.flatMap { io.github.m0use001.planability.data.ProjectFileRepo.tree(it.id) })
+                        .filterIsInstance<io.github.m0use001.planability.data.ProjectFileRepo.Node.File>()
+                        .map { it.f }
+                    val near = FileLibraryQuery.nearest(
+                        name,
+                        pool.map { it.sub to it.name },
+                        limit = 5,
+                    )
+                    val hint = if (near.isEmpty()) "" else
+                        " 最接近的文件名：" + near.joinToString("、") + "（用这个路径重读）"
                     return ToolExecResult.fail(
-                        "文件「" + name + "」不在文件库；" + (uerr ?: "") +
-                            " 附件可改用 file_read_document(path=attachments/<文件名>) 读取"
+                        "文件「" + name + "」**不在文件库**（= 路径/文件名不对，不是文件太长、也不是读不了）；" +
+                            (uerr ?: "") +
+                            " 附件可改用 file_read_document(path=attachments/<文件名>) 读取。" +
+                            hint +
+                            " 若仍要自己找，先用 file_library_list(query=关键词) 过滤（**别全量列库**）。"
                     )
                 }
                 // 2026-11-03：二进制的办公文档在库里没有正文（ProjectFile.content 只存文本），
@@ -2375,7 +2237,13 @@ object ToolExecImpls {
                     // 同一文件 file_read_document 却能读到，AI 无所适从）
                     val dir = io.github.m0use001.planability.data.ProjectFileRepo.resolveDir(f.projectId, f.sub)
                     val real = dir?.let { File(it, f.name) }
-                    if (real != null && real.exists() && real.isFile) runCatching { parseDocText(real) }.getOrDefault("")
+                    if (real != null && real.exists() && real.isFile) runCatching {
+                        parseDocText(
+                            real,
+                            pageFrom = a.optInt("page", 0),
+                            pageTo = a.optInt("pageTo", 0),
+                        )
+                    }.getOrDefault("")
                     else ""
                 } else f.content
                 if (body.isBlank() && ext in DOC_EXTS) {

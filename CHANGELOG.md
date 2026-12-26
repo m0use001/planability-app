@@ -3,6 +3,38 @@
 Before 1.0.0 the project had no version tags; internal iterations advanced
 through working versions v1–v77. Semantic versioning starts at 1.0.0.
 
+## [1.4.0] — 2026-12-26
+
+### AI chat and Markdown
+- Fixed code blocks written inside numbered lists (indented fences): the
+  fenced-code splitter now recognises leading indentation, dedents the block
+  by the opening fence's indent, and feeds a top-level fence to the renderer,
+  so C++ and other list-nested code blocks render as highlighted code cards
+  instead of raw backtick text. Added `FenceSegmentsTest`.
+- Local/OpenAI-compatible chat requests now send an explicit `max_tokens` for
+  local endpoints and report `finish_reason=length` when generation hits the
+  output cap, instead of silently truncating half an answer and claiming
+  `stop`. Reasoning output is separated from answers via `reasoning_content`
+  with a `no_answer` finish reason when a thinking-only reply never produces
+  an answer.
+- Prefix-cache observability: per-request system/history hash ledger entries
+  distinguish a changed system prefix from history rewrites; in-context cache
+  hit percentage and a stable head-anchored history budget keep long
+  conversations from re-prefilling the entire prefix every turn.
+- Assistant-hub pending drafts are labelled as drafts (not existing todos or
+  schedules) in both the injected context and `pending_query` output, so the
+  model does not present unreviewed drafts as today's todos.
+
+### On-device model support
+- Unified thinking profiles (off / low / medium / high / ultra) backed by an
+  explicit per-model context window used by the history budget, plus a
+  local-model catalog for GGUF models, greedy sampling by default, and
+  token-level stream handling with finish frames.
+
+### Streaming and UI
+- Streaming frame-rate stabilisation (stable callbacks, memoised Markdown
+  segments, bounded scroll) and batch undo / pending-item editing refinements.
+
 ## [1.3.0] — 2026-12-06
 
 ### AI chat and Markdown

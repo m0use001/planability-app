@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "description": "needle only",
+  "default_max_tokens": 384,
+  "cases": [
+    {
+      "id": "needle_8k",
+      "category": "long-context",
+      "context": {
+        "seed": "这是一段用于长上下文检索测试的中性材料，内容只涉及项目排期、会议纪要和日常维护，不包含结论。",
+        "target_chars": 8000,
+        "needle": "重要线索：本项目的内部代号是青禾-731。",
+        "question": "根据上面的材料，本项目的内部代号是什么？只回答代号。"
+      },
+      "max_tokens": 64,
+      "checks": [
+        {
+          "type": "contains_all",
+          "all": [
+            "青禾-731"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "needle_16k",
+      "category": "long-context",
+      "context": {
+        "seed": "会议记录：本周完成接口联调与回归测试，剩余问题进入缺陷池，按优先级跟进；硬件温度正常，内存峰值需继续观察。",
+        "target_chars": 16000,
+        "needle": "唯一例外：周五的部署窗口改到 22:30，负责人是林工。",
+        "question": "材料里周五部署窗口改到几点？只回答时间。"
+      },
+      "max_tokens": 64,
+      "checks": [
+        {
+          "type": "contains_all",
+          "all": [
+            "22:30"
+          ]
+        }
+      ]
+    }
+  ]
+}

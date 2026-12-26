@@ -652,6 +652,9 @@ fun HomeScreen(onSelectTab: (String) -> Unit) {
                         },
                         detailWidth = io.github.m0use001.planability.ui.common.BoardLayout.DetailWidth,
                         detail = { k ->
+                            // 2026-12-20 根修同 PlanScreen：detail 瓦片同组合位置复用，编辑器
+                            // remember 不带条目 key 会把上一条的状态（时间/完成态）写进这一条。
+                            androidx.compose.runtime.key(k) {
                             when (k.first) {
                                 "score" -> androidx.compose.runtime.CompositionLocalProvider(
                                     // ScoreDetailContent 的返回按钮走 LocalOverlayClose（默认空实现）——瓦片里补上
@@ -710,6 +713,7 @@ fun HomeScreen(onSelectTab: (String) -> Unit) {
                                 "countdown" -> io.github.m0use001.planability.ui.plan.CountdownManageScreen(
                                     onDone = { showCountdowns = false }, deferBack = true
                                 )
+                            }
                             }
                         },
                         main = {

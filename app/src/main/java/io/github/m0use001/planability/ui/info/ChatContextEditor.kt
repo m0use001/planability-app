@@ -105,22 +105,60 @@ internal fun ContextEditorScreen(
 
     // 会话内消息按 effectiveTranscript 口径取（与上下文组装一致：游标后、有内容的 user/assistant/tool）
     suspend fun refresh() {
+        // 2026-12-17 诊断埋点：数据加载的起止与规模（用户「还是打不开」）
+        val t0 = System.currentTimeMillis()
+        android.util.Log.i("CtxEditor", "refresh 开始 session=$sessionId")
         val s = io.github.m0use001.planability.data.Graph.chat.session(sessionId) ?: return
-        val msgs = effectiveTranscript(
-            io.github.m0use001.planability.data.Graph.chat.messagesOf(sessionId), s.clearBefore
-        )
-        rounds = chatRounds(msgs)
-        roundTokens = rounds.map { r ->
-            r.indexRange.sumOf { io.github.m0use001.planability.ai.ContextEngine.estTokens(msgs[it].content) }
+        // 2026-12-17 用户「上下文管理与压缩选择页面也打不开」根修之二：
+        // 原来这段在**主线程**跑——全量 messagesOf（SELECT *，1003 条消息带 toolCallsJson）
+        // + effectiveTranscript 复制 + chatRounds 分组 + 逐条 estTokens 扫描全文，
+        // 微积分会话直接卡死主线程。挪到 Default 线程一次算完再回填 state。
+        val data = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val msgs = effectiveTranscript(
+                io.github.m0use001.planability.data.Graph.chat.messagesOf(sessionId), s.clearBefore
+            )
+            val r = chatRounds(msgs)
+            val tok = r.map { round ->
+                round.indexRange.sumOf { io.github.m0use001.planability.ai.ContextEngine.estTokens(msgs[it].content) }
+            }
+            val mk = runCatching { io.github.m0use001.planability.data.Graph.compactMarkers.rangesOf(sessionId) }
+                .getOrDefault(emptyList())
+            android.util.Log.i(
+                "CtxEditor",
+                "refresh 后台算完 消息=${msgs.size} 轮=${r.size} 标记=${mk.size} 耗时=${System.currentTimeMillis() - t0}ms"
+            )
+            Triple(r, tok, mk)
         }
-        markers = runCatching { io.github.m0use001.planability.data.Graph.compactMarkers.rangesOf(sessionId) }
-            .getOrDefault(emptyList())
+        rounds = data.first
+        roundTokens = data.second
+        markers = data.third
+        android.util.Log.i("CtxEditor", "refresh 回填完成 耗时=${System.currentTimeMillis() - t0}ms")
     }
     LaunchedEffect(sessionId) { refresh() }
 
     // 某轮被哪个区间标记覆盖（null=未压缩）
-    fun markerCovering(r: ChatRound): CompactMarkerEntity? =
-        markers.firstOrNull { r.firstId >= it.firstCompactedMessageId && r.lastId <= it.lastCompactedMessageId }
+    //
+    // 2026-12-17 两处修正（都源于用户「还是打不开」的真机复验）：
+    // ① **语义必须保持「区间包含」**：轮 [r.firstId, r.lastId] 落在压缩区间
+    //    [m.first, m.last] 内就算命中，**不要求 firstId 恰好等于区间起点**
+    //    （压缩区间通常横跨多轮，第一轮之后的几轮 firstId 更大）。
+    //    我一度改成「firstId 精确匹配 + Map 查表」——那会让区间内的后续轮**漏判**，
+    //    entries 分组随之错乱，LazyColumn 的 key（取条目首轮下标）撞车
+    //    → **列表文字整片重叠**（真机 247 轮实测可见）。教训：优化前先确认语义。
+    // ② **性能**：区间数本来就少（个位数），线性扫描本身不贵；贵的是「每次重组
+    //    重新扫几百轮」。现在把「每轮 → 覆盖它的区间」**按 rounds/markers 变化缓存**，
+    //    组合期直接查表 → 每次重组 O(轮数) 且零重复扫描。
+    val coveringByRound: Map<Int, CompactMarkerEntity> = remember(rounds, markers) {
+        val out = HashMap<Int, CompactMarkerEntity>(rounds.size)
+        rounds.forEachIndexed { idx, r ->
+            markers.firstOrNull {
+                r.firstId >= it.firstCompactedMessageId && r.lastId <= it.lastCompactedMessageId
+            }?.let { out[idx] = it }
+        }
+        out
+    }
+    /** 第 [idx] 轮被哪个压缩区间覆盖（null=未压缩）。按下标查，O(1)。 */
+    fun markerCoveringAt(idx: Int): CompactMarkerEntity? = coveringByRound[idx]
 
     // 选区（按 rounds 的下标）
     val selIdx: IntRange = run {
@@ -129,12 +167,12 @@ internal fun ContextEditorScreen(
         if (a < 0 || b < 0) IntRange.EMPTY else if (a <= b) a..b else b..a
     }
     val selRounds = if (selIdx.isEmpty()) emptyList() else selIdx.map { rounds[it] }
-    val selAllCompacted = selRounds.isNotEmpty() && selRounds.all { markerCovering(it) != null } &&
-        selRounds.map { markerCovering(it) }.distinct().size == 1
+    val selAllCompacted = selRounds.isNotEmpty() && selRounds.all { markerCoveringAt(rounds.indexOf(it)) != null } &&
+        selRounds.map { markerCoveringAt(rounds.indexOf(it)) }.distinct().size == 1
 
     // ── 统计（2026-11-04 用户：顶部统计条 + 选中实时 token）──
     val selTok = selIdx.sumOf { roundTokens.getOrElse(it) { 0 } }
-    val compactedTok = rounds.indices.filter { markerCovering(rounds[it]) != null }
+    val compactedTok = rounds.indices.filter { markerCoveringAt(it) != null }
         .sumOf { roundTokens.getOrElse(it) { 0 } }
     // 2026-11-15 用户：标题栏要「现在上下文多少」+「该会话总计压缩多少」。
     // **当前总上下文**取 ChatEngine 的权威值（= 下一轮真正会发出去的载荷总量，含系统提示/
@@ -146,19 +184,24 @@ internal fun ContextEditorScreen(
     // 顺带 80+ 轮的组合开销也降下来。
     // 条目 = 单轮，或被同一个压缩标记覆盖的一段连续轮（组头 + 组内各轮）。
     val entries: List<Pair<CompactMarkerEntity?, List<Int>>> = run {
+        // 2026-12-17 诊断埋点：组合期这步是 O(轮数 × 标记数)，长会话会重。
+        // 超过 300ms 就打一条——用户「还是打不开」多半就是它把主线程占住了。
+        val t0 = System.currentTimeMillis()
         val out = mutableListOf<Pair<CompactMarkerEntity?, List<Int>>>()
         var i = 0
         while (i < rounds.size) {
-            val cov = markerCovering(rounds[i])
+            val cov = markerCoveringAt(i)
             if (cov == null) {
                 out += (null to listOf(i)); i++
             } else {
                 val g = mutableListOf(i)
                 var j = i + 1
-                while (j < rounds.size && markerCovering(rounds[j])?.id == cov.id) { g += j; j++ }
+                while (j < rounds.size && markerCoveringAt(j)?.id == cov.id) { g += j; j++ }
                 out += (cov to g); i = j
             }
         }
+        val dt = System.currentTimeMillis() - t0
+        if (dt > 300) android.util.Log.w("CtxEditor", "组合期 entries 构造耗时 ${dt}ms（轮=${rounds.size} 标记=${markers.size}）")
         out
     }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -168,13 +211,26 @@ internal fun ContextEditorScreen(
         if (rounds.isEmpty() || autoScrolled) return@LaunchedEffect
         // item 0 = 作者注卡，其后才是各条目 → 最后一个条目的下标 = entries.size
         runCatching { listState.scrollToItem(entries.size) }
+            .onFailure { android.util.Log.w("CtxEditor", "scrollToItem(${entries.size}) 失败", it) }
         autoScrolled = true
+    }
+    // 2026-12-17 诊断埋点：**组合期总耗时**。SideEffect 在每次组合提交后跑，
+    // 与上一次组合的起点配对 → 直接量出「这一帧组合占了主线程多久」。
+    // 超过 300ms 就是「页面打不开」的元凶（主线程被占 → 触摸无响应 → 看起来没打开）。
+    var lastComposeStart by remember { mutableStateOf(0L) }
+    lastComposeStart = System.currentTimeMillis()
+    androidx.compose.runtime.SideEffect {
+        val dt = System.currentTimeMillis() - lastComposeStart
+        if (dt > 300) android.util.Log.w(
+            "CtxEditor",
+            "组合期耗时 ${dt}ms（轮=${rounds.size} 标记=${markers.size} 条目=${entries.size}）"
+        )
     }
 
     /** 批量选中：选中**最近的一段**未被压缩的连续轮（压缩动作要求选区连续，
      *  跨过已压缩段会把它们再压一遍）。全都没压缩时=全选。 */
     fun selectAllUncompacted() {
-        val free = rounds.indices.filter { markerCovering(rounds[it]) == null }
+        val free = rounds.indices.filter { markerCoveringAt(it) == null }
         if (free.isEmpty()) { selFirst = -1; selLast = -1; return }
         var start = free.last()
         while (start - 1 in free) start--
@@ -285,7 +341,7 @@ internal fun ContextEditorScreen(
     io.github.m0use001.planability.app.PredictiveBackOverlay(onBack = {
         haptics.perform(HapticEngine.Kind.Tap)
         onDismiss()
-    }) {
+    }, fullscreen = true) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -417,7 +473,11 @@ internal fun ContextEditorScreen(
                 }
                 itemsIndexed(
                     items = entries,
-                    key = { ei, e -> "e" + (e.second.firstOrNull() ?: ei) }
+                    // key 必须**全局唯一**。原来取「条目首轮下标」，但压缩组与它覆盖的
+                    // 单轮条目首轮可能相同（分组边界变化时）→ key 撞车 → LazyColumn
+                    // 复用错 item → **列表文字整片重叠**（真机 247 轮实测）。
+                    // 现在用「条目序号」做 key：条目在列表里的位置唯一，稳定且无歧义。
+                    key = { ei, _ -> "e" + ei }
                 ) { _, entry ->
                     val cov = entry.first
                     val group = entry.second
@@ -621,7 +681,7 @@ internal fun ContextEditorScreen(
                         if (selAllCompacted) {
                             TextButtonCompat("取消压缩") {
                                 haptics.perform(HapticEngine.Kind.Tap)
-                                val m = markerCovering(selRounds.first()) ?: return@TextButtonCompat
+                                val m = markerCoveringAt(rounds.indexOf(selRounds.first())) ?: return@TextButtonCompat
                                 busy = true
                                 scope.launch {
                                     ChatEngine.manualUncompact(sessionId, m.id)

@@ -30,8 +30,23 @@ object DumpContract {
      */
     val COLLECTION_FIELDS: Map<String, Set<String>> = mapOf(
         // v3（计划整合 P1/P2）：schedules/todos 加 planId；todos 加 habitKey；新增 plans 集合
-        "schedules" to setOf("title", "date", "startIso", "endIso", "note", "project", "planId", "priority"),
-        "todos" to setOf("title", "date", "time", "priority", "status", "project", "planId", "habitKey"),
+        // 第二十三批（Top9 分类地点数据链）：schedules/todos 补 place/lat/lng/placePoi/labels/tagId
+        "schedules" to setOf(
+            "title", "date", "startIso", "endIso", "note", "project", "planId", "priority",
+            "place", "lat", "lng", "placePoi", "labels", "tagId",
+            // 第二十六批（重复/提醒数据链）
+            "repeatRule", "excludedDates", "remindMin",
+        ),
+        "todos" to setOf(
+            "title", "date", "time", "priority", "status", "project", "planId", "habitKey",
+            "place", "lat", "lng", "placePoi", "labels", "tagId",
+            // 第二十五批（Top10 打卡面板）：监督/数据记录配置（候选判定与详情徽章）
+            "supervisionEnabled", "dataRecordEnabled", "dataRecordKind", "dataRecordLabel",
+            "dataRecordUnit", "dataRecordOptions",
+            // 第二十六批（重复/提醒/百分比数据链）
+            "repeatType", "repeatDays", "repeatInterval", "repeatEnd", "permanent",
+            "excludedDates", "remindMin", "percentDone",
+        ),
         "notes" to setOf("title", "body", "pinned", "project", "notebookId"),
         "notebooks" to setOf("name", "coverStyle", "coverHue", "coverText", "coverLayout"),
         "memories" to setOf("name", "description", "body", "type", "importance", "accessCount", "lastAccessAt", "inIndex"),
@@ -44,5 +59,12 @@ object DumpContract {
         // dump v3（计划整合 P1）：轻量专项计划。id 直接写 uid（跨端稳定身份，与记忆证据
         // 用名同理）；PC 端 naturalKey=uid。goal/status/uid 可选（putIf），revision>1 才写。
         "plans" to setOf("title", "goal", "project", "status", "uid", "revision"),
+        // 第二十三批（挂账域数据链，schemaVersion 不抬=增集合对旧消费方无害）：
+        // 倒数日/分类地点/打卡流水/成就——桌面月历角标、Top9、打卡面板、成就墙的真数据源。
+        // 没有时间戳列的 countdowns/categories 用导出时刻、checkin 用 at、成就用 unlockedAt 当版本戳。
+        "countdowns" to setOf("title", "target", "repeatYearly", "note", "weekday", "dayOfMonth"),
+        "categories" to setOf("name", "kind", "hue", "lat", "lng", "displayNames"),
+        "checkin_records" to setOf("todoId", "date", "at", "kind", "numValue", "unit", "textValue", "tags"),
+        "achievements" to setOf("key", "unlockedAt"),
     )
 }

@@ -108,6 +108,27 @@ object LocalModelClient {
         }
     }
 
+    /**
+     * 覆盖当前模型的上下文上限（写跨进程文件，随后重选当前模型让引擎按新 nCtx 重载）。
+     * 传 null/0/负数 = 删除覆盖，回到 Spec 默认值。只用于设置页或验收，不进对话路径。
+     */
+    suspend fun setNCtx(context: Context, nCtx: Int?) {
+        LocalEngine.setNCtxOverride(context, nCtx)
+        if (engineEnabled()) {
+            val current = LocalEngine.selectedName(context)
+            runCatching { postBody("/v1/local/select", JSONObject().put("model", current).toString()) }
+        }
+    }
+
+    /** 设置当前模型的统一档位；不支持的档位直接拒绝，不写状态、不静默降级。 */
+    suspend fun setProfile(context: Context, profile: LocalProfile): Boolean {
+        val spec = LocalEngine.specFor(LocalEngine.selectedName(context))
+        if (!resolveLocalProfile(spec, profile).supported) return false
+        LocalEngine.setProfile(context, profile)
+        if (!engineEnabled()) return true
+        return postBody("/v1/local/profile", JSONObject().put("profile", profile.id).toString())
+    }
+
     private suspend fun post(path: String): Boolean = postBody(path, "{}")
 
     private suspend fun postBody(path: String, json: String): Boolean = withContext(Dispatchers.IO) {

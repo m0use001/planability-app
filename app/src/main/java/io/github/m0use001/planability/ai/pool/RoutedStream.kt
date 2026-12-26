@@ -28,8 +28,33 @@ object RoutedStream {
     /** 一次发送在池上的最长排队时间（秒）：超过就报错，让上层决定重试 */
     private const val MAX_QUEUE_SEC = 120.0
 
+    /**
+     * 换号日志钩子：生产环境由 Graph.init 接到 android.util.Log（本文件保持
+     * 纯 Kotlin——被 JVM 单测覆盖，android.util.Log 在单测里未 mock 会炸）。
+     * 测试里可注入收集器断言换号行为。null = 静默。
+     */
+    @Volatile var logHook: ((String) -> Unit)? = null
+
+    /**
+     * 2026-12-24：**换号也救不了的错误**（请求本身有问题，换一个上游还是同样结果）——
+     * 401/403 key 无效、400 参数/模型名不对、404 路由不存在。这类失败直接上报终止，
+     * 不做无谓的全池轮询（每个号都白打一次请求、白等冷却）。
+     * 429/5xx/网络错/超时 = 上游临时状态，换号有意义。
+     */
+    internal fun isFatalForRetry(message: String): Boolean {
+        val m = message.lowercase()
+        if (Regex("\\b40[0134]\\b").containsMatchIn(m)) return true
+        return m.contains("模型未配置") || m.contains("api key") && (m.contains("invalid") || m.contains("不正确") || m.contains("无效"))
+    }
+
+
     /** 进程级池缓存：池里带运行时状态（滑动窗口/RPM/冷却），**必须跨请求复用** */
     private var poolCache: MutableMap<String, UpstreamPool> = mutableMapOf()
+
+    /** 仅测试用：清空池缓存（池状态跨用例污染会让单测互相影响） */
+    internal fun resetPoolsForTest() {
+        synchronized(poolCache) { poolCache.clear() }
+    }
 
     /** 该模型名是否走 Routability 路由（供 UI/诊断显示） */
     fun isRoutabilityModel(modelName: String): Boolean =
@@ -95,6 +120,7 @@ object RoutedStream {
                     // 全试过一遍：清空重试（冷却可能已过），先等一会儿
                     if (tried.isNotEmpty()) tried = mutableSetOf()
                     val w = minOf(pool.shortestWait(t), 5.0)
+                    emit(StreamEvent.Progress("所有账号冷却中，等待 ${w.toInt()}s…"))
                     kotlinx.coroutines.delay((w * 1000).toLong())
                     queueWait += w
                     continue
@@ -103,6 +129,7 @@ object RoutedStream {
                 val cd = up.cooldownRemaining(t)
                 if (cd > 0) {
                     val w = minOf(cd, pool.shortestWait(t), 5.0)
+                    emit(StreamEvent.Progress("${up.name} 冷却中，等待 ${w.toInt()}s…"))
                     kotlinx.coroutines.delay((w * 1000).toLong())
                     queueWait += w
                     continue
@@ -111,10 +138,12 @@ object RoutedStream {
                 val rateWait = up.waitSec(t)
                 if (rateWait > 0) {
                     val w = minOf(rateWait, 5.0)
+                    emit(StreamEvent.Progress("${up.name} 限流间隔，等待 ${w.toInt()}s…"))
                     kotlinx.coroutines.delay((w * 1000).toLong())
                     queueWait += w
                     continue
                 }
+
 
                 val entry = usable.firstOrNull { it.first.id == up.id }
                 if (entry == null) { tried.add(up.id); continue }
@@ -123,6 +152,8 @@ object RoutedStream {
                 up.markSent(t)
                 var sawContent = false
                 var failed = false
+                var fatal = false
+                var failMsg = ""
 
                 try {
                     send(cfg).collect { ev ->
@@ -133,6 +164,8 @@ object RoutedStream {
                                 emit(ev)
                             }
                             is StreamEvent.Usage, is StreamEvent.Completed -> emit(ev)
+                            // 内部转发的进度事件：原样给下游（ChatEngine 写状态行）
+                            is StreamEvent.Progress -> emit(ev)
                             // 2026-11-14 服务端搜索来源：也算「有输出」——否则整轮只搜不答时
                             // 池子会以为这个号没产出内容而误判冷却。
                             is StreamEvent.Sources -> {
@@ -141,9 +174,20 @@ object RoutedStream {
                             }
                             is StreamEvent.Failed -> {
                                 failed = true
-                                val m = ev.message ?: ""
+                                failMsg = ev.message ?: ""
+                                val m = failMsg
                                 if (m.contains("429")) up.on429(now()) else up.on5xx(now())
-                                emit(ev)
+                                // 2026-12-24 关键修复：**不再把 Failed 透传给下游**。
+                                // 原来这里 emit(ev) —— ChatEngine 收到任何 Failed 就终止整轮，
+                                // 池的"换号重试"实际从未生效：免费上游一抖整轮就报
+                                // "模型接口错误 503/连接中断"。现在首包前失败只记账+换号，
+                                // 全池试尽才把最后的错误报出去。
+                                // 例外：401/400/404 这类换号救不了的，立即上报不轮询。
+                                if (isFatalForRetry(m)) {
+                                    sawContent = false
+                                    emit(ev)
+                                    fatal = true
+                                }
                             }
                         }
                     }
@@ -151,20 +195,36 @@ object RoutedStream {
                     throw e
                 } catch (e: Exception) {
                     failed = true
+                    failMsg = e.message ?: "网络错误"
                     up.onNetworkError(now())
-                    lastError = "${entry.first.displayName}: ${e.message ?: "网络错误"}"
                 }
 
-                // 成功，或已流出内容（半截回复不换号重发，避免重复内容/重复计费）
-                if (!failed || sawContent) return@flow
+                // 已流出内容：半截回复不换号重发（避免重复内容/重复计费）——
+                // 但若流中夹带 Failed（如 finish_reason 截断），仍要透传给下游收尾。
+                if (sawContent) {
+                    if (failed) emit(StreamEvent.Failed(failMsg))
+                    return@flow
+                }
+                if (fatal) return@flow
+                if (!failed) return@flow
 
+                // 首包前失败：记账，换下一个号（不再终止整轮）
                 tried.add(up.id)
-                if (lastError == null) lastError = "${entry.first.displayName}: 首包失败"
+                lastError = "${entry.first.displayName}: ${failMsg.ifBlank { "首包失败" }}"
+                logHook?.invoke(
+                    "上游 ${entry.first.id} 首包失败，换号重试（已试 ${tried.size}/${usable.size}）：${failMsg.take(120)}"
+                )
+                // UI 进度：让用户知道在换号而不是卡死（不进正文）
+                emit(StreamEvent.Progress(
+                    "${entry.first.displayName} 失败，换下一个账号（${tried.size}/${usable.size}）…"
+                ))
                 if (tried.size >= usable.size) {
-                    tried = mutableSetOf()
-                    val w = minOf(pool.shortestWait(now()), 5.0)
-                    kotlinx.coroutines.delay((w * 1000).toLong())
-                    queueWait += w
+                    // 全池各试了一次仍全挂：不再无限轮询，把最后的错误报给用户
+                    //（比等满 120s 再报要快得多，且错误信息是真实的最后一错）
+                    emit(StreamEvent.Failed(
+                        "所有 ${usable.size} 个账号都失败了。最后错误：$lastError"
+                    ))
+                    return@flow
                 }
             }
         }

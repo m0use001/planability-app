@@ -12,7 +12,8 @@ import org.json.JSONObject
  * AI 在新旧两版内容之间混乱（2026-11-14 用户实录）。
  *
  * 修复口径：删除消息前扫描被删流量，把其中 memory_add **新建**的记忆
- * markInvalid（标失效不删行，历史记原因「来源消息已撤回」，镜像下次导出带 invalid）。
+ * softDelete 真删（2026-12-09 用户拍板：原「标失效不删行」被按名直查口连正文端给模型，
+ * AI 照读旧设定还把墓碑当误标另写新条）。
  *
  * 识别双层（取并集）：
  * ① assistant 消息 toolCallsJson（`[{"id","name","args"}]`）里 name=="memory_add"
@@ -52,8 +53,13 @@ object RecallReversal {
     }
 
     /**
-     * 撤回 [removed] 这批消息时回收记忆。返回已作废的内部名列表（空 = 无需告知）。
+     * 撤回 [removed] 这批消息时回收记忆。返回已回收的内部名列表（空 = 无需告知）。
      * 调用方在 `deleteFrom` 之前传被删消息，删除动作由调用方自己执行。
+     *
+     * 2026-12-09 用户拍板：撤回产生的回收走**真删**（softDelete）而不是标「已失效」——
+     * 墓碑条目曾被 [ToolExecImpls] 的按名直查口「带【已作废】标注连正文」端给模型，
+     * AI 照样读到旧设定、还把墓碑当「误标」另写一条现行记录（用户实录）。
+     * isDeleted 在所有读取口（recall/注入/一跳扩展/按名直查）都被过滤，历史留 DELETE 记录可审计。
      */
     suspend fun revokeFor(sessionId: Long, removed: List<ChatMessage>): List<String> {
         if (removed.isEmpty()) return emptyList()
@@ -66,9 +72,7 @@ object RecallReversal {
             if (mem.isDeleted || mem.invalidAt != 0L) continue
             // 只撤本会话写的、且在被撤流量期间新建的条目
             if (mem.originSession != sessionId || mem.createdAt < minCreated) continue
-            runCatching {
-                Graph.memories.markInvalid(mem.id, AppTime.nowMillis(), "来源消息已撤回（撤回流量里 AI 写入的记忆）")
-            }
+            runCatching { Graph.memories.softDelete(mem.id) }
             revoked.add(n)
         }
         return revoked

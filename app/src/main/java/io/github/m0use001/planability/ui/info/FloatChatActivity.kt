@@ -781,7 +781,10 @@ private fun FloatChatRoot(
                     // 下限：留得出输入区 + 一条消息；上限：别挡住整个屏
                     val minH = (INPUT_H.value + 90f + PANE_CHROME.value) * density.density
                     val maxH = screenH * density.density * 0.88f
-                    val newH = (cur.height + dyPx).coerceIn(minH, maxH)
+                    // 2026-12-23 同类空区间防护（同 InputBarScrollbar 闪退）：悬浮窗能拖小，
+                    // 窗高 < ~280dp 时 maxH 会小于 minH → coerceIn 抛 IllegalArgumentException。
+                    // 与 HScrollHint 同款修法：下界钳进上界，保证 min <= max 恒成立。
+                    val newH = (cur.height + dyPx).coerceIn(minOf(minH, maxH), maxH)
                     // 矩形交给引擎改，不在 UI 层自己写几何
                     snap = movePane(snap, role, cur.copy(height = newH), cfg)
                 },

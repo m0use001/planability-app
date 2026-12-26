@@ -6,20 +6,41 @@ junitVersion = "1.1.5"
 espressoCore = "3.5.1"
 lifecycleRuntimeKtx = "2.6.1"
 activityCompose = "1.8.0"
-kotlin = "2.2.10"
+# 2026-12-08：Kotlin 2.2.10 → 2.2.20。
+# 为什么必须升：Compose Multiplatform 1.13.0（2026-12-01 转正）的 POM 钉 kotlin-stdlib 2.2.20，
+# Phase 5（桌面 Compose Desktop 重写）要用它；桌面模块的 KGP 必须与 shared 的 KGP 同版本，
+# 否则 shared 的产物与桌面侧二进制对不齐。
+# 联动项：ksp 的版本号前半段必须与 KGP 严格一致 → 同步升到 2.2.20-2.0.2。
+#
+# 为什么只改这一行就能让 app 也用上 2.2.20（AGP 9 内置 Kotlin 版本钉在 2.2.10）：
+# app 的 Kotlin 编译器来自**构建脚本类路径**上的 KGP。AGP 9.3.0 传递带 kotlin-gradle-plugin 2.2.10，
+# 而根 build.gradle.kts 里 alias(libs.plugins.kotlin.compose) / alias(libs.plugins.kotlin.multiplatform)
+# （都带 version.ref = kotlin）把 KGP 2.2.20 拉上类路径，Gradle 的冲突解析取最高版本 → 整条类路径用 2.2.20，
+# AGP 的内置 Kotlin 也随之用 2.2.20。实证：`./gradlew buildEnvironment` 输出
+# `org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.10 -> 2.2.20` + `compose-compiler-gradle-plugin:2.2.20`。
+# 反面做法（别再走）：在 :app 用带版本号的 alias 申请 org.jetbrains.kotlin.android →
+# 报 "plugin is already on the classpath with an unknown version"（版本已在类路径上，不能再按版本申请）。
+# 守卫见 app/src/test/java/io/github/m0use001/planability/ToolchainVersionGuardTest.kt。
+kotlin = "2.2.20"
 composeBom = "2026.02.01"
 # material3 单独抬到 1.5.0-beta02（BOM 2026.02.01 只到 1.5.0-alpha28，其 MotionScheme 还是 internal）。
 # beta02 里 MotionScheme.expressive() 与 MaterialTheme(motionScheme=) 已转公开（javap 实查无改名、无实验注解），
 # 其余 compose 件仍走 BOM；beta02 的 POM 要求 ui/foundation 1.12.0，Gradle 会自动抬齐。
 # BOM 升级含此版本的版本后，这两行（本条 +下方 version.ref）可删掉回归 BOM 管理。见内部动效审计文档 §1。
 material3 = "1.5.0-beta02"
+# Phase 5 桌面 Compose 重写（:desktop-app，pc-b 归属）：Compose Multiplatform 1.13.0
+# （2026-12-01 转正，M3E 三 API public；desktop-b POC stable 回归已验：152MB/冷启 1.1s）。
+# 只给桌面模块用；Android 侧仍走 composeBom/material3（不同模块依赖各自解析，互不干扰）。
+composeMultiplatform = "1.13.0"
 room = "2.7.2"
 glance = "1.1.1"
 vosk = "0.3.75"
 mlkitTextChinese = "16.0.1"
 biometric = "1.1.0"
 okhttp = "4.12.0"
-ksp = "2.2.10-2.0.2"
+# KSP 版本号前半段必须与 KGP 完全一致（KSP 1.x 时代的老规矩延续到 2.x）：
+# Kotlin 2.2.20 对应的 KSP 线是 2.2.20-2.0.x（2.0.2/2.0.3/2.0.4 均发布）。
+ksp = "2.2.20-2.0.2"
 jlatexmathAndroid = "0.2.0"
 # 阶段 0（度量）用：版本号是查 Google Maven 的 maven-metadata.xml 得到的当前稳定版，不是猜的
 benchmark = "1.5.0"
@@ -36,6 +57,11 @@ poi = "5.2.3"
 pdfboxAndroid = "2.0.27.0"
 
 [libraries]
+# Phase 5 桌面 Compose：桌面 material3 坐标（与 Android 侧 material3 1.5.0-beta02 互不干扰）
+compose-material3-desktop = { group = "org.jetbrains.compose.material3", name = "material3", version.ref = "composeMultiplatform" }
+# 封面图标款（COVER_ICON）的 filled 图标池；MaterialIconSet 扫它的 jar 枚举图标。
+# JB 的 material-icons 停发在 1.7.3（之后并入 material3），API 在 CMP 1.13 下稳定可用。
+compose-material-icons-desktop = { group = "org.jetbrains.compose.material", name = "material-icons-extended", version = "1.7.3" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
@@ -78,3 +104,5 @@ ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 # androidLibrary 必须用 AGP 9 的专用插件（旧 com.android.library + androidTarget() 与内置 Kotlin 冲突）。
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
 android-kotlin-multiplatform-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
+# Phase 5 桌面 Compose：CMP 插件（桌面壳 :desktop-app 专用）
+compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "composeMultiplatform" }

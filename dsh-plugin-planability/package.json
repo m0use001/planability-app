@@ -1,0 +1,20 @@
+{
+  "name": "dsh-plugin-planability",
+  "version": "0.1.0",
+  "description": "DSH plugin: share Planability project memories across phone, desktop and DSH sessions.",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "memory.js",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node --test test/memory.test.mjs test/plugin.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

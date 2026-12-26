@@ -159,6 +159,9 @@ interface AgentDeps {
 	 * of what is produced rather than something a consumer might forget.
 	 */
 	skillBlock?: (userText: string) => Promise<string>;
+
+	/** Cross-software project memory block (project folder on disk, shared with phone/DSH). */
+	sharedMemoryBlock?: (userText: string) => Promise<string>;
 }
 
 
@@ -387,6 +390,11 @@ export class ChatAgent {
 			try { skillBlock = await this.deps.skillBlock(userText); }
 			catch { skillBlock = ''; }   // a broken skills dir must not break the turn
 		}
+		let sharedBlock = '';
+		if (this.deps.sharedMemoryBlock) {
+			try { sharedBlock = await this.deps.sharedMemoryBlock(userText); }
+			catch { sharedBlock = ''; }   // shared memory is a projection; never break a turn over a file
+		}
 		this.history.push({ role: 'user', content: userText });
 		await this.persist(userText.slice(0, 24).replace(/\s+/g, ' '));
 		// Loop guard is per-turn: a fresh user instruction deserves a fresh budget.
@@ -438,8 +446,9 @@ export class ChatAgent {
 				}
 				// M19-4: skills are reference material, appended after the reminder so they sit
 				// closest to the conversation — they are the most context-sensitive part.
-				if (skillBlock) { system += skillBlock; }
-				this.systemParts = parts;
+			if (skillBlock) { system += skillBlock; }
+			if (sharedBlock) { system += `\n\n${sharedBlock}`; }
+			this.systemParts = parts;
 				const abort = new AbortController();
 				const onAbort = () => abort.abort();
 				// caller's abort signal (managed by ChatService) — poll via isAborted hook + local listener

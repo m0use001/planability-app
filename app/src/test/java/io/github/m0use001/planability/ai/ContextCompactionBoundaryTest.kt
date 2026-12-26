@@ -297,8 +297,13 @@ class ContextCompactionBoundaryTest {
     fun `assemble 仍然调用 capHistory，作为最后一道保险`() {
         val ctx = source("app/src/main/java/io/github/m0use001/planability/ai/ContextEngine.kt")
         assertTrue(
-            "assemble 里没有 capHistory 了 —— 只剩条数截断的话，单个大工具结果就能占满窗口",
-            ctx.contains("val history = capHistory(fullHistory, historyBudget())")
+            "assemble 里没有 token 预算截断了 —— 只剩条数截断的话，单个大工具结果就能占满窗口" +
+                "（2026-12-23 起走 capHistoryStableHead：头部锚定+量化砍回，内部仍委托 capHistory 按 token 裁）",
+            ctx.contains("capHistoryStableHead(fullHistory, budget, keepFromIdx)")
+        )
+        assertTrue(
+            "capHistoryStableHead 不再委托 capHistory（分组/工具对规则必须只有一套实现）",
+            Regex("capHistoryStableHead[\\s\\S]*val kept = capHistory\\(seg, cutBudget\\)").containsMatchIn(ctx)
         )
     }
 
@@ -310,7 +315,13 @@ class ContextCompactionBoundaryTest {
         assertTrue(
             "喂给摘要模型的旧摘要不是 takeLast(2000) —— take 取的是开头（最旧的），" +
                 "而真正需要接续的是最近发生的事",
-            chat.contains("session.memoryPrompt.takeLast(2000)")
+            chat.contains(".takeLast(2000)")
+        )
+        // 2026-12-18：状态行现在放在摘要链**最前面**（唯一权威的「当前进度」），
+        // takeLast 会把它切掉 → 摘要模型看不到当前进度，就会照旧要点复述过期状态。
+        assertTrue(
+            "喂给摘要模型的旧摘要没有单独带上【当前状态】行 —— 状态行被 takeLast 切掉了",
+            chat.contains("lastSummaryStateLine(session.memoryPrompt)")
         )
         // 合并/封顶走 mergeSummary（那里是 takeLast，cap=6000）
         assertTrue(
@@ -318,7 +329,7 @@ class ContextCompactionBoundaryTest {
             chat.contains("mergeSummary(")
         )
         val ctx = source("app/src/main/java/io/github/m0use001/planability/ai/ChatContext.kt")
-        assertTrue("mergeSummary 不是 takeLast", ctx.contains("(base + addition).takeLast(cap)"))
+        assertTrue("mergeSummary 不是 takeLast", ctx.contains("body.takeLast(bodyCap)"))
         assertFalse(
             "ChatContext 里又出现 take(cap)（会把最新的摘要静默丢掉）",
             ctx.contains("(base + addition).take(cap)")

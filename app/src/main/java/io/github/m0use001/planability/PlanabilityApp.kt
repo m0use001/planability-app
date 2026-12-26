@@ -107,6 +107,30 @@ class PlanabilityApp : Application() {
                 }
             }
         }
+        // 2026-12-08：引擎已下载模型 → ai_models「本地 NPU」表同步（选择器直接可选）。
+        // 写表的「扫描模型」按钮在隐藏 provider 详情页、用户进不去（两轮实拍坐实）；
+        // :localai 冷启动加载模型列表要几秒，所以轮询到 present 非空再同步（幂等）。
+        Graph.appScope.launch {
+            runCatching {
+                var present: List<String> = emptyList()
+                for (i in 0 until 20) {
+                    present = io.github.m0use001.planability.ai.local.LocalModelClient.status()?.present
+                        ?.toList() ?: emptyList()
+                    if (present.isNotEmpty()) break
+                    kotlinx.coroutines.delay(2000)
+                }
+                io.github.m0use001.planability.ai.local.syncLocalModelsIntoProviderTable(present)
+                // 2026-12-09：端侧模型的**工具调用能力探针**（PC 端实报「有几个小模型根本
+                // 不支持工具调用」）。探针只在引擎已加载该模型时才有意义：本地服务会按需
+                // 加载当前选中的模型，探针请求本身就会触发加载。探到 tool_calls 才认定支持。
+                runCatching {
+                    io.github.m0use001.planability.ai.local.LocalEngine.probeToolCalling(
+                        Graph.appContext,
+                        io.github.m0use001.planability.ai.local.LocalEngine.selectedName(Graph.appContext)
+                    )
+                }
+            }
+        }
         // 数据变更 → 刷新桌面小组件
         Graph.appScope.launch {
             Graph.dataVersion.flow.collectLatest { refreshWidgets() }
@@ -198,6 +222,20 @@ class PlanabilityApp : Application() {
                 if (Graph.settings.raw("local.engine") == "1") {
                     delay(1500)
                     startService(android.content.Intent(this@PlanabilityApp, io.github.m0use001.planability.ai.local.LocalLlmService::class.java))
+                }
+            }
+            // 2026-12-13：:localai 被 GenieX 原生崩溃带走时 START_STICKY 不生效
+            // （native abort 不是系统可重启的正常退出），于是主进程活着、18181 无人监听：
+            // App 内部只会「探测不通→回退云端」，端侧能力静默消失；外部直连则全断连
+            // （12-13 手机评测 233 条请求里 172 条 RemoteDisconnected）。
+            // 这里做巡检自愈：引擎开着但端口不通 → 重新拉起服务（主进程可启自己应用的服务）。
+            while (true) {
+                delay(90_000)
+                runCatching {
+                    if (Graph.settings.raw("local.engine") != "1") return@runCatching
+                    if (io.github.m0use001.planability.ai.local.LocalEngineHealth.checkAndMaybeLog(true)) {
+                        startService(android.content.Intent(this@PlanabilityApp, io.github.m0use001.planability.ai.local.LocalLlmService::class.java))
+                    }
                 }
             }
         }

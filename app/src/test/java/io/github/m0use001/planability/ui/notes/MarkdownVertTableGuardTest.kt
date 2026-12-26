@@ -97,13 +97,19 @@ class MarkdownVertTableGuardTest {
             2, Regex("\\.onSizeChanged \\{ containerPx").findAll(block).count())
     }
 
-    /** 2026-11-12 用户「组件/图的横滑跟右滑菜单手势冲突」：屏缘豁免 + 图表块登记 */
+    /**
+     * 2026-12-08 用户实拍「复制可横滑组件会直接触发滑动其他页面」：**组件优先**——
+     * 命中已登记的横滑组件一律让位；旧契约的「屏缘 28dp 豁免」反噬（代码块贴边起手，
+     * 每次横滑都开抽屉）已废除。守卫改钉新契约，防旧条件回潮。
+     */
     @Test
     fun `横滑与右滑菜单共存`() {
         val nav = read("app/NavShell.kt")
-        assertTrue("抽屉手势缺屏缘豁免（edgeSwipeDrawerOpen + swipeRightToOpen 两处都要）",
-            Regex("down\\.position\\.x > edgeExemptPx").findAll(nav).count() >= 2)
-        assertTrue("豁免带宽没定义", nav.contains("28.dp.toPx()"))
+        assertTrue("旧契约的屏缘豁免条件不许回潮（代码块横滑会再次触发开抽屉）",
+            !nav.contains("down.position.x > edgeExemptPx"))
+        // 两处手势（edgeSwipeDrawerOpen + swipeRightToOpen）都要「命中组件即让位」
+        val yieldToComponent = Regex("inHScrollZone\\(down\\.position\\)").findAll(nav).count()
+        assertTrue("抽屉/搜索手势必须命中横滑组件即让位（两处都要）", yieldToComponent >= 2)
         val diagram = read("ui/notes/MarkdownDiagrams.kt")
         // 图表块的 horizontalScroll 分支前必须登记 hScrollZone（否则抽屉抢图）
         val scrollBranch = diagram.substringAfter("natWidthDp > maxWidth")

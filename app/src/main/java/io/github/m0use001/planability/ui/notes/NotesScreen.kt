@@ -104,6 +104,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.mutableStateOf
@@ -1603,7 +1604,10 @@ private fun NotesListBoard(
     }
 
     // 2026-11-07 P0-2：列表改投影行（不含正文，打开笔记再取全文）
-    LaunchedEffect(version, inTrash) {
+    // 2026-12-10：key 补 notebook.id——BoardDeck 各板常驻组合（lastBook 设计），从 A 本退回
+    // 网格再点 B 本时组合实例不换、version 也不变，原来列表沿用 A 本的查询结果不重查
+    // （真机实拍：「乒乓球」显示在「政治」下）。守卫：NotebookListFollowGuardTest。
+    LaunchedEffect(version, inTrash, notebook.id) {
         if (inTrash) {
             trashed = Graph.notes.trashedRows()
         } else {
@@ -1615,7 +1619,7 @@ private fun NotesListBoard(
     // 主线程 contains 扫描，2000 篇实测 p90=89ms）。searchRows 非 null = 搜索态；
     // 回收站无搜索框，顺手修掉「列表态输入的 query 残留过滤回收站」的隐性 bug。
     var searchRows by remember { mutableStateOf<List<NoteRow>?>(null) }
-    LaunchedEffect(query, version, inTrash) {
+    LaunchedEffect(query, version, inTrash, notebook.id) {
         if (inTrash || query.isBlank()) {
             searchRows = null
             return@LaunchedEffect
@@ -3580,6 +3584,10 @@ fun MarkdownView(
     // 会把之后所有兄弟节点的耗时一起算进来，数字虚高。这里只保留 mdStats 定义。
     val content: @Composable () -> Unit = content@{
     fenceSegs.forEach { seg ->
+        // 2026-12-08 掉帧根修（用户「AI 输出时剧烈掉帧」）：流式消息每 chunk 整段 md 变，
+        // 没有 key 时**所有已写完的段**都被重组重渲（长回复 = 每帧重排全文 → 掉帧）。
+        // 按段内容 key：内容不变的段 Compose 直接跳过重组，只有还在长的那段参与。
+        key(seg.text) {
         if (seg.code) {
             MdCodeBlock(seg.text, chatCodeBar, onExportCode)
             Spacer(Modifier.height(10.dp))
@@ -3622,8 +3630,9 @@ fun MarkdownView(
             }
             if (buf.isNotBlank()) MdTextLines(buf.toString())
         }
+        } // key(seg.text)
     }
-    }
+    } // content lambda 结束
     if (selectable) {
         SelectionContainer(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth()) { content() }
@@ -3632,12 +3641,7 @@ fun MarkdownView(
         content()
     }
     // 2026-11-21 探针：组合内就地取差值（不含 apply/measure，也不含后续兄弟节点）。
-    // 每段都上报（>2ms 由 ScrollTrace 过滤）——单段都不大但同一帧里堆了好几条才是真凶，
-    // 只有按帧求和才能看出来（最差帧 99ms 而单段 <10ms 就是这个形态）。
     val dtCompose = android.os.SystemClock.elapsedRealtime() - tCompose0
-    io.github.m0use001.planability.core.ScrollTrace.noteSlowCompose(
-        dtCompose.toInt(), mdStats.third, mdStats.first, mdStats.second
-    )
     if (dtCompose > 25) {
         android.util.Log.w(
             "MdPerf",
@@ -3647,7 +3651,7 @@ fun MarkdownView(
 }
 
 /** 数一行里 ``` 出现几次（用来判「单行内联围栏」）。 */
-private fun fenceTickCount(line: String): Int {
+internal fun fenceTickCount(line: String): Int {
     var n = 0
     var i = 0
     while (true) {
@@ -3690,31 +3694,48 @@ private fun splitFenceSegments(md: String): List<FenceSeg> {
     return parsed
 }
 
-private fun splitFenceSegmentsUncached(md: String): List<FenceSeg> {
+internal fun splitFenceSegmentsUncached(md: String): List<FenceSeg> {
     val segs = mutableListOf<FenceSeg>()
     val cur = StringBuilder()
     var inCode = false
+    var fenceIndent = 0
 
     fun flushText() {
         segs += FenceSeg(false, cur.toString().trimEnd('\n'))
         cur.clear()
     }
+    // 2026-12-26 根修（用户「未被识别的 CPP 代码块」，真机 chat_messages id=9709）：
+    // 模型把代码块写进有序列表项（`1. …` 后空行再缩进）时整段缩进 3 空格——这是 CommonMark
+    // 合法围栏；旧判定 `line.startsWith("```")` 要求顶格，缩进围栏认不出 → 整段回落成正文、
+    // ``` 原样露出。改成「去掉行首空白后」判围栏，并记住开栏缩进，闭栏时把整段（含 ``` 行）
+    // 统一 dedent 掉该缩进 → 交给 MdCodeBlock 的仍是顶格围栏、代码缩进也还原。
+    fun flushCode() {
+        val body = cur.toString().trimEnd('\n')
+        segs += FenceSeg(
+            code = true,
+            text = if (fenceIndent > 0) body.lines().joinToString("\n") { stripUpTo(it, fenceIndent) }
+                   else body
+        )
+        cur.clear()
+    }
 
     md.lines().forEach { line ->
+        val trimmed = line.trimStart()
         val ticks = fenceTickCount(line)
         when {
-            // 单行内联围栏：```` ```lang code``` ```` —— 自成一段，且不影响 inCode
-            ticks >= 2 -> {
+            // 单行内联围栏（```lang code```，一行两处 ```）：自成一段，且不影响 inCode
+            !inCode && ticks >= 2 -> {
                 flushText()
                 segs += FenceSeg(true, line.trim())
             }
-            line.startsWith("```") -> {
+            trimmed.startsWith("```") -> {
                 if (inCode) {
                     cur.appendLine(line) // 闭合围栏归属代码段
-                    segs += FenceSeg(true, cur.toString().trimEnd('\n'))
-                    cur.clear()
+                    flushCode()
+                    fenceIndent = 0
                 } else {
                     flushText()
+                    fenceIndent = line.length - trimmed.length  // 开栏自身的缩进
                     cur.appendLine(line) // 开始围栏归属代码段
                 }
                 inCode = !inCode
@@ -3722,11 +3743,20 @@ private fun splitFenceSegmentsUncached(md: String): List<FenceSeg> {
             else -> cur.appendLine(line)
         }
     }
-    segs += FenceSeg(inCode, cur.toString().trimEnd('\n'))
+    // 未闭合围栏仍按代码止损（与旧行为一致），只是补上 dedent。
+    if (inCode) flushCode() else flushText()
     return segs.filter { it.text.isNotBlank() }
 }
 
-private data class FenceSeg(val code: Boolean, val text: String)
+/** 去掉行首至多 n 个空格（缩进步长，遇非空格即停）。 */
+private fun stripUpTo(line: String, n: Int): String {
+    var i = 0
+    while (i < n && i < line.length && line[i] == ' ') i++
+    return line.substring(i)
+}
+
+// internal：splitFenceSegmentsUncached 返回值需暴露给单测（见 FenceSegmentsTest）。
+internal data class FenceSeg(val code: Boolean, val text: String)
 
 /** chart 数据行解析："类别:数值"（逗号/中文逗号分隔） */
 private fun chartEntries(buf: List<String>): List<Pair<String, Float>> =
@@ -4185,12 +4215,7 @@ private fun MdTextLines(text: String) {
                 val merged = parseMdTable(tbl)
                 if (merged.size >= 2) {
                     android.os.Trace.beginSection("Md.Table")
-                    // 2026-11-21 探针：调用点就地计时（表格组件内部用 SideEffect 会算到帧末）
-                    val tt0 = android.os.SystemClock.elapsedRealtime()
                     MdTable(merged.first(), merged.drop(1))
-                    io.github.m0use001.planability.core.ScrollTrace.noteComposePart(
-                        "表", (android.os.SystemClock.elapsedRealtime() - tt0).toInt()
-                    )
                     android.os.Trace.endSection()
                     Spacer(Modifier.height(10.dp))
                 } else {
@@ -4227,10 +4252,6 @@ private fun MdTextLines(text: String) {
         }
         i++
     }
-    // 2026-11-21 探针：组合内就地取差值（SideEffect 是全帧末，会吞掉后续兄弟节点的耗时）
-    io.github.m0use001.planability.core.ScrollTrace.noteComposePart(
-        "文", (android.os.SystemClock.elapsedRealtime() - tLines0).toInt()
-    )
 }
 
 /** 轻量 Markdown 表格：第一行为表头，列宽按内容比例（最多 6 列，超出并入末列） */

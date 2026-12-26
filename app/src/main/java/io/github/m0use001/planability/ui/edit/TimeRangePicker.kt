@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -129,6 +130,10 @@ fun TimeRangePickerScreen(
 ) {
     var startMin by remember { mutableIntStateOf(initialStart.hour * 60 + initialStart.minute) }
     var endMin by remember { mutableIntStateOf(initialEnd.hour * 60 + initialEnd.minute) }
+    // 2026-12-21 用户：吸附开关放「我的 → 更多设置」（全局 dragSnap5Min，默认开），
+    // 时间选择器与日历时间轴共用同一处开关；本页不再单独放局部开关。
+    val settings by Graph.settings.snapshot.collectAsState()
+    val snap5 = settings.dragSnap5Min
     var blocks by remember { mutableStateOf<List<DayBlock>>(emptyList()) }
     // 2026-10-29：与首页时间轴同款着色 —— 标签名下取色，没标签落主色
     var labelHues by remember { mutableStateOf<Map<String, Float>>(emptyMap()) }
@@ -396,6 +401,8 @@ fun TimeRangePickerScreen(
                             // 整块拖动 = 平移。2026-10-25：**绝对位移 + 1 分钟粒度**——
                             // 原来按事件增量累积，慢拖时余数会漂。整块平移不做整点吸附
                             // （吸附只发生在把手被拖到左侧时间数字上时）。
+                            // 2026-12-21：顶栏「5分钟吸附」打开后，整块平移也落到 5 分钟刻度。
+                            val snap5Drag by rememberUpdatedState(snap5)
                             Box(Modifier.fillMaxSize().pointerInput(minPx) {
                                 var base = 0
                                 var total = 0f
@@ -423,8 +430,10 @@ fun TimeRangePickerScreen(
                                             total += drag.y
                                         }
                                         val dur = endMin - startMin
-                                        val ns = clampMinute(base + (total / minPx).roundToInt())
-                                            .coerceIn(0, 24 * 60 - dur)
+                                        var ns = clampMinute(base + (total / minPx).roundToInt())
+                                        // 12-21「5分钟吸附」：开→整块平移落到最近 5 分钟刻度
+                                        if (snap5Drag) ns = ((ns + 2) / 5) * 5
+                                        ns = ns.coerceIn(0, 24 * 60 - dur)
                                         if (ns != startMin) {
                                             // 整块平移不做整点吸附（用户：只有拖到左侧数字才吸附），
                                             // 每跨 5 分钟给一次轻震，避免 1 分钟粒度下持续嗡嗡。
@@ -462,7 +471,8 @@ fun TimeRangePickerScreen(
                                 labelWpx = with(density) { LABEL_W.toPx() },
                                 handleLeftPx = with(density) {
                                     (LABEL_W + GAP + (EDIT_W - 64.dp) / 2).toPx()
-                                }
+                                },
+                                snap5 = snap5
                             ) { startMin = it }
                             // 下把手：拖结束
                             Handle(
@@ -473,7 +483,8 @@ fun TimeRangePickerScreen(
                                 labelWpx = with(density) { LABEL_W.toPx() },
                                 handleLeftPx = with(density) {
                                     (LABEL_W + GAP + (EDIT_W - 64.dp) / 2).toPx()
-                                }
+                                },
+                                snap5 = snap5
                             ) { endMin = it }
                         }
                         // 短块（< 44dp）的时间胶囊：画在块**外层**（块 Box 高 = 块高，
@@ -522,12 +533,14 @@ private fun Handle(
     range: IntRange,
     labelWpx: Float,
     handleLeftPx: Float,
+    snap5: Boolean = false,
     onValue: (Int) -> Unit
 ) {
     val haptics = LocalHaptics.current
     // 手势块只建一次（key 不含 value），当前值/回调必须用最新态，否则拖到一半还在用旧起点
     val current by rememberUpdatedState(value)
     val onChange by rememberUpdatedState(onValue)
+    val snap5Now by rememberUpdatedState(snap5)
     Box(
         modifier
             .width(64.dp)
@@ -562,9 +575,12 @@ private fun Handle(
                         val raw = (base + (total / minPx).roundToInt()).coerceIn(0, 24 * 60)
                         val overLabels = handleLeftPx + change.position.x <= labelWpx
                         val nearestHour = ((raw + 30) / 60) * 60
-                        val target = if (overLabels && kotlin.math.abs(raw - nearestHour) <= HOUR_MAGNET) {
+                        // 2026-12-21：5分钟吸附开→先落 5 分钟刻度，再叠加左侧数字的整点吸附
+                        // （整点本来就是 5 的倍数，两项不冲突）。
+                        val snapped5 = if (snap5Now) ((raw + 2) / 5) * 5 else raw
+                        val target = if (overLabels && kotlin.math.abs(snapped5 - nearestHour) <= HOUR_MAGNET) {
                             nearestHour
-                        } else raw
+                        } else snapped5
                         val next = target.coerceIn(range.first, range.last)
                         if (next != last) {
                             last = next

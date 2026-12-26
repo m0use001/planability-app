@@ -762,19 +762,17 @@ fun Modifier.edgeSwipeDrawerOpen(
             val stripPx = with(density) { 132.dp.toPx() }
             val openDistance = with(density) { 64.dp.toPx() }
             val slop = viewConfiguration.touchSlop
-            // 2026-11-12 用户「组件/图的横滑跟右滑菜单手势冲突」：表格/公式/图登记横滑区后，
-            // 铺满宽的组件让「开菜单」在屏上找不到落点（数学课满屏公式）。给屏缘留 28dp
-            // 豁免带：起点贴左缘一律开菜单（标准抽屉交互），区内的中段照常滚组件。
-            val edgeExemptPx = with(density) { 28.dp.toPx() }
             awaitEachGesture {
                 // Initial 通道：父级先于子级滚动看到事件——否则滚动子级先消费，手势永远失效
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 if (down.position.y > size.height - stripPx) return@awaitEachGesture
-                // v19.7：按在横向滚动条上（chips / 模型选择条 / 月历周带）时让位给它，不开抽屉；
-                // v19.12：屏缘 28dp 例外——组件占满宽后菜单仍可从屏缘开出
-                if (io.github.m0use001.planability.core.ShellChrome.inHScrollZone(down.position) &&
-                    down.position.x > edgeExemptPx
-                ) return@awaitEachGesture
+                // v19.7：按在横向滚动条上（chips / 模型选择条 / 月历周带 / 代码块 / 公式 / 图）时让位给它。
+                // 2026-12-08 用户「复制可横滑组件会触发开抽屉」：原条件要求起点不在屏缘 28dp 内
+                // 才让位——代码块贴左边，从屏缘起手横滑必然被当成「开抽屉」。改为**组件优先**：
+                // 命中已登记的横滑组件即让位（屏缘豁免只在非组件区兜底，抽屉仍可从空白屏缘开出）。
+                if (io.github.m0use001.planability.core.ShellChrome.inHScrollZone(down.position)) {
+                    return@awaitEachGesture
+                }
                 var opened = false
                 var locked = false
                 var startX = down.position.x
@@ -824,14 +822,14 @@ fun Modifier.swipeRightToOpen(enabled: Boolean, onOpen: () -> Unit): Modifier = 
             val stripPx = with(density) { 132.dp.toPx() }
             val openDistance = with(density) { 64.dp.toPx() }
             val slop = viewConfiguration.touchSlop
-            // 与 edgeSwipeDrawerOpen 同款屏缘豁免（2026-11-12 表格/公式/图横滑冲突）
-            val edgeExemptPx = with(density) { 28.dp.toPx() }
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 if (down.position.y > size.height - stripPx) return@awaitEachGesture
-                if (io.github.m0use001.planability.core.ShellChrome.inHScrollZone(down.position) &&
-                    down.position.x > edgeExemptPx
-                ) return@awaitEachGesture
+                // 2026-12-08 用户实拍「代码块横滑直接触发开抽屉」：命中已登记的横滑组件
+                // 一律让位（不再有屏缘豁免——代码块贴边起手，豁免等于每次横滑都开抽屉）。
+                if (io.github.m0use001.planability.core.ShellChrome.inHScrollZone(down.position)) {
+                    return@awaitEachGesture
+                }
                 var opened = false
                 var locked = false
                 val startX = down.position.x
@@ -1232,7 +1230,13 @@ private fun GlobalSearchContent(
                                         onClick = {
                                             haptics.perform(HapticEngine.Kind.Tap)
                                             focusManager.clearFocus()
-                                            openSearchItem(row.primary, onClose)
+                                            // 2026-12-11 用户「点击强制跳最早一条」根修：折叠行
+                                            // 的 primary 是排序最前的（时间倒序=最新），但跳转
+                                            // 走的是模板 id，编辑器显示模板自身的 start——重复
+                                            // 日程看起来永远跳到最早一期。改跳**代表条**（最新）
+                                            // 并把它的时间带过去（presetDate），编辑器显示的就是
+                                            // 用户点的那一期。
+                                            openSearchRow(row, onClose)
                                         }
                                     )
                                 }
@@ -1265,7 +1269,7 @@ private fun GlobalSearchContent(
                                         onClick = {
                                             haptics.perform(HapticEngine.Kind.Tap)
                                             focusManager.clearFocus()
-                                            openSearchItem(row.primary, onClose)
+                                            openSearchRow(row, onClose)
                                         }
                                     )
                                 }
@@ -1460,7 +1464,13 @@ private fun SearchResultRow(
                 }
             }
             Text(
-                subtitleOf(item),
+                // 2026-12-11 用户「同名信息粘成一条」：折叠行（count>1）副标题补
+                // 「最新 ~ 最早」时间范围，粘住的几期至少看得清各在什么时候。
+                if (row.count > 1) {
+                    val times = row.items.mapNotNull { it.whenText.ifBlank { null } }
+                    if (times.size >= 2) subtitleOf(item) + "（${times.first()} ~ ${times.last()}）"
+                    else subtitleOf(item)
+                } else subtitleOf(item),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -1470,12 +1480,17 @@ private fun SearchResultRow(
     }
 }
 
-/** 打开一条结果：走 Router 跨页跳转（与抽屉其它行同一条路径）。 */
-private fun openSearchItem(item: SearchItem, onClose: () -> Unit) {
+/** 打开一条结果：走 Router 跨页跳转（与抽屉其它行同一条路径）。
+ *  2026-12-11：改收**折叠行**——重复日程跳模板编辑器时把代表条（最新一期）的日期
+ *  preset 过去，否则编辑器显示模板自身的 start=系列最早一期（用户「点击强制跳最早一条」）。
+ *  待办同理（presetDate 让编辑器定位到那一期而非锚点日）。
+ */
+private fun openSearchRow(row: SearchRowModel, onClose: () -> Unit) {
+    val item = row.primary
     onClose()
     when (item.kind) {
-        SearchKind.SCHEDULE -> Router.openSchedule("plan", item.id)
-        SearchKind.TODO -> Router.openTodo("plan", item.id)
+        SearchKind.SCHEDULE -> Router.openSchedule("plan", item.id, presetDate = item.atMillis)
+        SearchKind.TODO -> Router.openTodo("plan", item.id, presetDate = item.atMillis)
         SearchKind.NOTE -> Router.openNote(item.id)
     }
 }

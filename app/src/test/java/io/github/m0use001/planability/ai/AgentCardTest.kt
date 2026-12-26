@@ -132,4 +132,31 @@ class AgentCardTest {
                 AgentCard.ROLEPLAY_POST_HISTORY.contains("句以内")
         )
     }
+
+    // ---------- 2026-12-20：文风反面示例（逐条粘贴的反面教材列表） ----------
+
+    @Test
+    fun 反面示例往返一致_空行过滤() {
+        val src = AgentCard(
+            persona = "人设",
+            styleAntiExamples = listOf("此外，值得一提的是……", "综上所述，我们可以看到…"),
+        )
+        val back = AgentCard.parse(src.toJson(), "fallback")
+        assertEquals(src.styleAntiExamples, back.styleAntiExamples)
+        // 数组里的空串/空白项被过滤（不把空条目喂进提示词）
+        val dirty = AgentCard.parse("""{"persona":"x","styleAntiExamples":["  第一条  ","","   ","第二条"]}""")
+        assertEquals(listOf("第一条", "第二条"), dirty.styleAntiExamples)
+        // 旧卡（无该字段）→ 空列表，不炸
+        assertEquals(emptyList<String>(), AgentCard.parse("""{"persona":"x"}""").styleAntiExamples)
+    }
+
+    @Test
+    fun 反面示例也展开角色卡宏() {
+        val card = AgentCard(
+            persona = "x",
+            styleAntiExamples = listOf("{{char}}总是说「希望这对你有帮助」"),
+        )
+        val r = card.rendered("◆", "阿明")
+        assertTrue(r.styleAntiExamples.single().contains("◆总是说"))
+    }
 }

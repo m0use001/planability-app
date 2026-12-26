@@ -1,6 +1,9 @@
 ﻿package io.github.m0use001.planability.ui.info
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -81,6 +84,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import io.github.m0use001.planability.ai.AiClient
 import io.github.m0use001.planability.ai.AiException
 import io.github.m0use001.planability.ai.ThinkingLevels
@@ -198,7 +205,6 @@ fun InfoCenterScreen() {
     var showMemory by remember { mutableStateOf(false) }
     // 图表全局默认设置（抽屉里「能力设置」正下方那个入口）
     var showChartDefaults by remember { mutableStateOf(false) }
-    var showAiHealth by remember { mutableStateOf(false) }
     // 全局图表默认：图表右上角三点菜单的初值来源。
     //
     // 从 settings snapshot **响应式派生**，不自己存一份 state：
@@ -231,6 +237,10 @@ var showHomeAssistantPicker by remember { mutableStateOf(false) }
 var homeAssistantId by remember { mutableStateOf(0L) }
 var homeAssistantName by remember { mutableStateOf("") }
     var showHomeLinkPicker by remember { mutableStateOf(false) }
+    // 2026-12-23（用户三次点名打断输入）：输入辅助菜单改为根层浮层，需要输入框在根层里的位置。
+    // 只保存坐标，不把菜单塞进布局流——输入框零位移、焦点/键盘不丢。
+    var rootOrigin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var inputAnchorPx by remember { mutableStateOf(androidx.compose.ui.unit.IntOffset.Zero) }
     var homeMemoryQuick by remember { mutableStateOf<String?>(null) }
     var chatProjectId by remember { mutableStateOf(0L) }
     var chatProjectName by remember { mutableStateOf("未选择项目") }
@@ -362,8 +372,6 @@ var showHomeSetup by remember { mutableStateOf(false) }
     var showToolsHub by remember { mutableStateOf(false) }
     // v53.3：资料总汇（记忆库 / 文件库 / 归档项目），抽屉底部瘦身后三者共用这一个入口
     var showDataHub by remember { mutableStateOf(false) }
-// v19.33：phone use 的 AI 可视/可操作区域设置
-var showPhoneUseRegion by remember { mutableStateOf(false) }
     var automationTab by remember { mutableIntStateOf(0) }
     var showCommands by remember { mutableStateOf(false) }
     var showVoiceInput by remember { mutableStateOf(false) }
@@ -379,12 +387,12 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
         if (prevInfoTab == "info" && t != "info") {
             showCapture = false; showGroupDigest = false; showPending = false
             showModel = false; showChat = false; chatSessionId = null
-            showSessions = false; showMemory = false; showChartDefaults = false; showAiHealth = false
+            showSessions = false; showMemory = false; showChartDefaults = false
             showHomeModelPicker = false; showHomePermMenu = false
             showHomeAssistantPicker = false; showHomeLinkPicker = false
             showProjectPicker = false; showHomeSetup = false; showProjectDetail = null
             showUsage = false; showAutomation = false; showFileLibrary = false
-            showSync = false; showAiCap = false; showPhoneUseRegion = false
+            showSync = false; showAiCap = false
             showCommands = false; showVoiceInput = false; showToolsHub = false
             showDataHub = false
             scope.launch { drawerState.close() }
@@ -555,13 +563,6 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
             showGroupDigest = true
         }
     }
-    // v21：phone-b 在「我的 → 设置」加了手机操控区域入口，跨屏路由由本页消费
-    LaunchedEffect(io.github.m0use001.planability.app.Router.pendingPhoneUseRegionOpen) {
-        if (io.github.m0use001.planability.app.Router.pendingPhoneUseRegionOpen) {
-            io.github.m0use001.planability.app.Router.pendingPhoneUseRegionOpen = false
-            showPhoneUseRegion = true
-        }
-    }
 
     // 抽屉打开期间锁外壳：隐藏底栏（非一级界面）——展开动画一开始就锁（与搜索抽屉同款），
     // 只用 isOpen 会等动画走完才隐藏，右滑过程中底栏仍亮着
@@ -673,11 +674,6 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                 closeDrawer()
                 showChartDefaults = true
             },
-            onAiHealth = {
-                enteredFromDrawer = true
-                closeDrawer()
-                showAiHealth = true
-            },
             projects = drawerProjects,
             sessions = drawerSessions,
             memoryCount = memoryCount,
@@ -764,22 +760,12 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
             // 原来这里是「AI能力开关」单页，MCP 与命令各占一行；合并后由 Hub 内部切换。
             onAiCapability = { enteredFromDrawer = true
                 closeDrawer(); showToolsHub = true },
-            onPhoneUseRegion = { enteredFromDrawer = true
-                closeDrawer(); showPhoneUseRegion = true },
-            // 抽屉已不再单独露 MCP / 命令（收进 ToolsHub），但回调保留：
-            // 别处（自动化文件夹等）仍可能按需直达，且删掉会改动 Drawer 的签名。
-            onMcp = {
-                enteredFromDrawer = true
-                closeDrawer()
-                automationTab = 1
-                showAutomation = true
-            },
             onCommands = { enteredFromDrawer = true
                 closeDrawer(); showCommands = true },
             onImport = {
                 enteredFromDrawer = true
                 closeDrawer()
-                automationTab = 2
+                automationTab = 1   // MCP tab 已删：原 2=导入 → 现 1=导入
                 showAutomation = true
             },
             onVoice = { enteredFromDrawer = true
@@ -911,22 +897,8 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(Modifier.padding(14.dp)) {
-                        // / 指令二级菜单（输入以 / 开头时显示，图1 式分区）
-                        if (homeInput.trimStart().startsWith("/")) {
-                            HomeSlashMenu(
-                                onPickFile = { homePickFile.launch(arrayOf("*/*")) },
-                                onPickImage = {
-                                    homePickImage.launch(androidx.activity.result.PickVisualMediaRequest(
-                                        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
-                                    ))
-                                },
-                                onModel = { showHomeModelPicker = true },
-                                onPerm = { showHomePermMenu = true },
-                                onMemory = { homeMemoryQuick = "/memory" },
-                                onSkill = { homeMemoryQuick = "/skill" },
-                                onClearInput = { homeInput = "" }
-                            )
-                        }
+                        // 2026-12-23：/ 与 @ 菜单已移到根层浮层（见 homeMenus），不再是内联卡——
+                        // 用户明确否决内联：菜单必须悬浮在输入框上方、输入框零位移且焦点/键盘不丢。
                         // 选择项目（2026-10-24 用户拍板：从工具行移到输入框上方左对齐——
                         // 工具行三枚图标加宽后空间吃紧，它是被挤掉的第一个）。
                         // 2026-10-25 修"歪"：图标 14→18dp 与下行权限 chip 同档、与输入框
@@ -956,13 +928,25 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                                 modifier = Modifier.widthIn(max = 200.dp)
                             )
                         }
+                        androidx.activity.compose.BackHandler(enabled = showHomeLinkPicker) {
+                            showHomeLinkPicker = false
+                        }
                         OutlinedTextField(
                             value = homeInput,
                             onValueChange = {
                                 homeInput = it
                                 if (it.endsWith("@")) showHomeLinkPicker = true
+                                else if (showHomeLinkPicker) showHomeLinkPicker = false
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().onGloballyPositioned { coords ->
+                                // 浮层菜单的锚点：输入框左上角在根层坐标系里的像素位置。
+                                // IME 弹起/页面滚动时 Compose 会重新回调，菜单跟着走，输入框本身不动。
+                                val o = coords.positionInWindow()
+                                inputAnchorPx = androidx.compose.ui.unit.IntOffset(
+                                    (o.x - rootOrigin.x).toInt(),
+                                    (o.y - rootOrigin.y).toInt(),
+                                )
+                            },
                             placeholder = { Text("向工作台提问…（/ 快捷菜单 · @ 勾连）") },
                             minLines = 3, maxLines = 6,
                             shape = RoundedCornerShape(14.dp)
@@ -1157,7 +1141,11 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                                     listOfNotNull(
                                         homeAssistantName.ifBlank { "通用助手" },
                                         homeModel.ifBlank { null },
-                                        "思考·" + ThinkingLevels.label(homeThinking)
+                                        "思考·" + ThinkingLevels.labelFor(
+                                            homeThinking,
+                                            io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+                                                .any { it.pullName == homeModel }
+                                        )
                                     ).joinToString(" · "),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1256,6 +1244,49 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                     }
                 )
                 Spacer(Modifier.height(16.dp))
+            }
+            // 2026-12-23：/ 与 @ 菜单的根层浮层。PopUp 只挂在根层（不随 verticalScroll 跑偏），
+            // 用输入框实测位置算出偏移，菜单贴在输入框上沿并向上展开；focusable=false 不抢焦点。
+            val homeMenus: @Composable () -> Unit = {
+                val showSlash = homeInput.trimStart().startsWith("/")
+                // 2026-12-23 补根：空菜单绝不挂 Popup——之前的黑框/删了 @ 还挡输入框，
+                // 就是这个 helper 不管有没有内容都创建窗口。现在没有菜单时连 Popup 都不创建。
+                if (showSlash || showHomeLinkPicker) {
+                    InputAnchoredMenu(anchor = inputAnchorPx, onDismiss = {
+                        showHomeLinkPicker = false
+                        if (homeInput.trimStart().startsWith("/")) homeInput = ""
+                    }) {
+                        // / 与 @ 互斥：同时命中时只显示 @（用户正在 @ 勾连，不该被 / 指令列表盖住）
+                        if (showSlash && !showHomeLinkPicker) {
+                            HomeSlashMenu(
+                                onPickFile = { homeInput = ""; homePickFile.launch(arrayOf("*/*")) },
+                                onPickImage = {
+                                    homeInput = ""
+                                    homePickImage.launch(androidx.activity.result.PickVisualMediaRequest(
+                                        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                                    ))
+                                },
+                                onModel = { showHomeModelPicker = true },
+                                onPerm = { showHomePermMenu = true },
+                                onMemory = { homeMemoryQuick = "/memory" },
+                                onSkill = { homeMemoryQuick = "/skill" },
+                                onClearInput = { homeInput = "" }
+                            )
+                        }
+                        if (showHomeLinkPicker) {
+                            LinkPickSheet(
+                                maxHeight = 220.dp,
+                                onDismiss = { showHomeLinkPicker = false },
+                                onPick = { ref, token ->
+                                    showHomeLinkPicker = false
+                                    if (homeLinked.none { it.kind == ref.kind && it.id == ref.id }) homeLinked = homeLinked + ref
+                                    homeInput = if (homeInput.endsWith("@")) homeInput.dropLast(1) + token + " "
+                                    else homeInput + " " + token + " "
+                                },
+                            )
+                        }
+                    }
+                }
             }
             if (wideInfo) {
                 // 2026-11-19 平板批：宽屏信息页 = **常驻工作台树侧栏 + 内容区**。
@@ -1381,18 +1412,25 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                                 }
                             }
                             ChatPane.Home -> {
-                                // 首页内容收进一条限宽列：左栏被工作台树占了，
-                                // 问候语 / 输入卡 / 今日安排 / 最近会话全在这条列里（不能再摊成两栏）。
-                                Column(
+                                Box(
                                     Modifier
-                                        .fillMaxHeight()
-                                        .adaptiveColumn(io.github.m0use001.planability.ui.common.WideWorkbenchMaxWidth)
-                                        .verticalScroll(leftScroll)
-                                        // 状态栏 inset 壳（SplitBoards）已垫，这里不再自己垫
-                                        .padding(horizontal = 20.dp)
+                                        .fillMaxSize()
+                                        .onGloballyPositioned { rootOrigin = it.positionInWindow() }
                                 ) {
-                                    leftContent()
-                                    rightContent()
+                                    // 首页内容收进一条限宽列：左栏被工作台树占了，
+                                    // 问候语 / 输入卡 / 今日安排 / 最近会话全在这条列里（不能再摊成两栏）。
+                                    Column(
+                                        Modifier
+                                            .fillMaxHeight()
+                                            .adaptiveColumn(io.github.m0use001.planability.ui.common.WideWorkbenchMaxWidth)
+                                            .verticalScroll(leftScroll)
+                                        // 状态栏 inset 壳（SplitBoards）已垫，这里不再自己垫
+                                            .padding(horizontal = 20.dp)
+                                    ) {
+                                        leftContent()
+                                        rightContent()
+                                    }
+                                    homeMenus()
                                 }
                             }
                             }
@@ -1400,15 +1438,22 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                     }
                 )
             } else {
-                Column(
+                Box(
                     Modifier
-                        .fillMaxHeight()
-                        .adaptiveColumn() // v57 平板：长页收进 840dp，手机天然 no-op
-                        .statusBarsPadding()
-                        .verticalScroll(leftScroll)
-                        .padding(horizontal = 20.dp)
+                        .fillMaxSize()
+                        .onGloballyPositioned { rootOrigin = it.positionInWindow() }
                 ) {
-                    leftContent()
+                    Column(
+                        Modifier
+                            .fillMaxHeight()
+                            .adaptiveColumn() // v57 平板：长页收进 840dp，手机天然 no-op
+                            .statusBarsPadding()
+                            .verticalScroll(leftScroll)
+                            .padding(horizontal = 20.dp)
+                    ) {
+                        leftContent()
+                    }
+                    homeMenus()
                 }
             }
         }
@@ -1504,7 +1549,6 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
     // 模型设置/智能体设置/模型显示 三 tab 总汇
     if (showModel) ModelSettingsHub(onDone = backToDrawer { showModel = false })
     if (showMemory) MemoryScreen(onDone = backToDrawer { showMemory = false })
-    if (showAiHealth) AiHealthScreen(onDone = backToDrawer { showAiHealth = false })
     if (showChartDefaults) io.github.m0use001.planability.ui.notes.ChartDefaultsDialog(
         onDismiss = { showChartDefaults = false },
         // 只写库：chartDefaults 派生自 settings snapshot，写完自动刷新
@@ -1513,12 +1557,6 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
     if (showFileLibrary) FileLibraryScreen(onDone = backToDrawer { showFileLibrary = false })
     if (showSync) io.github.m0use001.planability.ui.files.SyncthingScreen(onDone = { showSync = false })
     if (showCommands) MemoryScreen(onDone = backToDrawer { showCommands = false }, initialType = "skill")
-    if (showPhoneUseRegion) deviceScreens.phoneUseRegion?.invoke(backToEntry {
-        showPhoneUseRegion = false
-        // 跨 tab 打开（我的 → 手机操控区域）：返回先回来源页，不落在信息页根。
-        // 从信息页右滑菜单进来时没记来源，这里直接返回、原地不动。
-        io.github.m0use001.planability.app.ShellNav.returnToSourceTab("info")
-    })
 // v19.12：发送设置面板——原来第二层平铺 3 个 chip，现在收成一行摘要，点开在这里改
     if (showHomeSetup) {
         androidx.compose.material3.ModalBottomSheet(contentWindowInsets = { WindowInsets.navigationBars }, 
@@ -1577,7 +1615,9 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                     )
                 }
                 SyncDivider()
-                // 思考档：五选一（v54：关/自适应/low/high/max，DeepSeek 力度档）
+                // 思考档：云端五选一；端侧只有布尔开关，收成三档
+                val localThinking = io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+                    .any { it.pullName == homeModel }
                 Text(
                     "思考",
                     style = MaterialTheme.typography.labelMedium,
@@ -1588,9 +1628,14 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    ThinkingLevels.ALL.forEach { k ->
-                        val label = ThinkingLevels.label(k)
-                        val on = homeThinking == k
+                    (if (localThinking) {
+                        io.github.m0use001.planability.ai.local.LocalEngine.availableProfiles(homeModel).map { it.id }
+                    } else ThinkingLevels.ALL).forEach { k ->
+                        val label = ThinkingLevels.labelFor(k, localThinking)
+                        val on = if (localThinking) {
+                            ThinkingLevels.sliderIndexFor(homeThinking, true) ==
+                                ThinkingLevels.sliderIndexFor(k, true)
+                        } else homeThinking == k
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -1603,6 +1648,15 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                                 .clickable {
                                     hapticsHome.perform(HapticEngine.Kind.Select)
                                     homeThinking = k
+                                    if (localThinking) {
+                                        io.github.m0use001.planability.ai.local.LocalProfile.of(k)?.let { profile ->
+                                            scope.launch {
+                                                io.github.m0use001.planability.ai.local.LocalModelClient.setProfile(
+                                                    io.github.m0use001.planability.data.Graph.appContext, profile
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                                 .padding(vertical = 10.dp),
                             horizontalArrangement = Arrangement.Center
@@ -1615,6 +1669,19 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
                             )
                         }
                     }
+                }
+                if (localThinking) {
+                    val profile = io.github.m0use001.planability.ai.local.migrateLocalProfile(homeThinking)
+                    val resolved = io.github.m0use001.planability.ai.local.resolveLocalProfile(
+                        io.github.m0use001.planability.ai.local.LocalEngine.specFor(homeModel), profile
+                    )
+                    Text(
+                        "思考${if (resolved.thinking) "开" else "关"} · " +
+                            "${resolved.contextTokens / 1024}K 上下文；思考过程会并入正文。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
                 }
             }
         }
@@ -1699,24 +1766,34 @@ var showPhoneUseRegion by remember { mutableStateOf(false) }
     if (showHomeModelPicker) {
         ModelPickerSheet(
             currentModel = homeModel.ifBlank { AiClient.config.modelName },
+            thinking = homeThinking,
+            onThinkingChange = { k -> homeThinking = k },  // 297 行 LaunchedEffect 自动落 kv
             onDismiss = { showHomeModelPicker = false },
             onPick = { name ->
                 showHomeModelPicker = false
                 homeModel = name
+                val localSpec = io.github.m0use001.planability.ai.local.LocalEngine.CATALOG
+                    .firstOrNull { it.pullName == name }
+                if (localSpec != null) {
+                    val requested = io.github.m0use001.planability.ai.local.migrateLocalProfile(homeThinking)
+                    val profile = if (io.github.m0use001.planability.ai.local
+                        .resolveLocalProfile(localSpec, requested).supported
+                    ) requested else localSpec.defaultProfile
+                    homeThinking = profile.id
+                    scope.launch {
+                        val ctx = io.github.m0use001.planability.data.Graph.appContext
+                        io.github.m0use001.planability.ai.local.LocalModelClient.select(ctx, name)
+                        io.github.m0use001.planability.ai.local.LocalModelClient.setProfile(ctx, profile)
+                    }
+                } else {
+                    // 切回云端：本地专属档位归一为自适应，别泄漏到云端五档。
+                    homeThinking = io.github.m0use001.planability.ai.ThinkingLevels.cloudLevelOf(homeThinking)
+                }
             }
         )
     }
-    if (showHomeLinkPicker) {
-        LinkPickSheet(
-            onDismiss = { showHomeLinkPicker = false },
-            onPick = { ref, token ->
-                showHomeLinkPicker = false
-                if (homeLinked.none { it.kind == ref.kind && it.id == ref.id }) homeLinked = homeLinked + ref
-                homeInput = if (homeInput.endsWith("@")) homeInput.dropLast(1) + token + " "
-                            else homeInput + " " + token + " "
-            }
-        )
-    }
+    // 2026-12-22：@ 菜单已从这里的裸渲染迁到输入卡内锚定 Popup（见上方输入卡），
+    // 原裸 LinkPickSheet 会盖住输入框、键盘弹起粗暴打断（与 ChatScreen 同款报障）。
     homeMemoryQuick?.let { t ->
         MemoryQuickDialog(
             initialType = if (t == "/skill") "skill" else "feedback",
@@ -1830,6 +1907,40 @@ private fun InfoHomeCapsule(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+/**
+ * 2026-12-23：输入辅助菜单的根层浮层。
+ *
+ * 用户三次点名的验收标准：菜单悬浮在输入框上方、输入框在输入法上面、弹出时输入框零位移、
+ * 焦点不丢、键盘不收。内联卡会把输入框顶出视口；把 Popup 放进 verticalScroll 又会跑偏到屏幕顶。
+ * 所以这里把 Popup 挂在根层 Box 上（不随滚动），用输入框实测的左上角坐标算偏移，
+ * 菜单贴输入框上沿向上展开；focusable=false 不抢输入框焦点。
+ */
+@Composable
+private fun InputAnchoredMenu(
+    anchor: IntOffset,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var size by remember { mutableStateOf(IntSize(1, 1)) }
+    if (anchor.x == 0 && anchor.y == 0) {
+        // 首帧还没量到输入框位置：什么都不画（绝不把菜单塞进布局流，哪怕一帧）。
+        Box(Modifier.size(0.dp))
+    } else {
+        Popup(
+            alignment = Alignment.TopStart,
+            offset = IntOffset(anchor.x, anchor.y - size.height),
+            onDismissRequest = onDismiss,
+            properties = PopupProperties(
+                focusable = false,
+                dismissOnBackPress = true,
+                dismissOnClickOutside = true,
+            ),
+        ) {
+            Box(Modifier.onSizeChanged { size = it }) { content() }
         }
     }
 }

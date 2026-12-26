@@ -26,6 +26,40 @@ class ThinkingLevelsTest {
     }
 
     @Test
+    fun `端侧统一五档且旧开关值迁移`() {
+        // 2026-12-09：追加重档 ultra-64/ultra-128（长上下文，KV 瘦模型专属，见 LocalProfile）
+        assertEquals(listOf("non-reasoning", "low", "medium", "high", "ultra", "ultra-64", "ultra-128"),
+            ThinkingLevels.levelsFor(local = true))
+        assertEquals(ThinkingLevels.ALL, ThinkingLevels.levelsFor(local = false))
+        assertEquals("non-reasoning", ThinkingLevels.labelFor("", local = true))
+        assertEquals("non-reasoning", ThinkingLevels.labelFor("off", local = true))
+        assertEquals("medium", ThinkingLevels.labelFor("on", local = true))
+        assertEquals("medium", ThinkingLevels.labelFor("max", local = true))
+        // 旧五档的 ordinal 不因追加而漂移（滑条落位稳定）
+        assertEquals(2, ThinkingLevels.sliderIndexFor("on", local = true))
+        assertEquals(4, ThinkingLevels.sliderIndexFor("ultra", local = true))
+        assertEquals(5, ThinkingLevels.sliderIndexFor("ultra-64", local = true))
+        assertEquals(6, ThinkingLevels.sliderIndexFor("ultra-128", local = true))
+        // 云端五档不受影响
+        assertEquals(4, ThinkingLevels.sliderIndexFor("max", local = false))
+        assertEquals("high", ThinkingLevels.labelFor("high", local = false))
+    }
+
+    @Test
+    fun `本地专属档位切回云端归一为自适应`() {
+        // 真机 2026-12-08：本地选 non-reasoning 后切回 deepseek-flash，云端滑条残留 non-reasoning。
+        assertEquals("", ThinkingLevels.cloudLevelOf("non-reasoning"))
+        assertEquals("", ThinkingLevels.cloudLevelOf("medium"))
+        assertEquals("", ThinkingLevels.cloudLevelOf("ultra"))
+        // 两端共用/云端原值不动
+        assertEquals("off", ThinkingLevels.cloudLevelOf("off"))
+        assertEquals("", ThinkingLevels.cloudLevelOf(""))
+        assertEquals("low", ThinkingLevels.cloudLevelOf("low"))
+        assertEquals("high", ThinkingLevels.cloudLevelOf("high"))
+        assertEquals("max", ThinkingLevels.cloudLevelOf("max"))
+    }
+
+    @Test
     fun `展示名映射`() {
         assertEquals("关", ThinkingLevels.label("off"))
         assertEquals("自适应", ThinkingLevels.label(""))
@@ -83,6 +117,25 @@ class ThinkingLevelsTest {
             assertEquals("enabled", b.optJSONObject("thinking")?.optString("type"))
             assertFalse("未知字段不塞（GLM 等可能 400）", b.has("reasoning_effort"))
         }
+    }
+
+    @Test
+    fun `端侧新档名在本地与 DeepSeek 都有明确映射`() {
+        val non = JSONObject()
+        applyOpenAiThinking(non, "non-reasoning", "http://127.0.0.1:18181")
+        assertEquals("disabled", non.optJSONObject("thinking")?.optString("type"))
+
+        for (level in listOf("low", "medium", "high", "ultra")) {
+            val local = JSONObject()
+            applyOpenAiThinking(local, level, "http://127.0.0.1:18181")
+            assertEquals("enabled", local.optJSONObject("thinking")?.optString("type"))
+        }
+        val medium = JSONObject()
+        applyOpenAiThinking(medium, "medium", "https://api.deepseek.com")
+        assertEquals("high", medium.optString("reasoning_effort"))
+        val ultra = JSONObject()
+        applyOpenAiThinking(ultra, "ultra", "https://api.deepseek.com")
+        assertEquals("max", ultra.optString("reasoning_effort"))
     }
 
     @Test

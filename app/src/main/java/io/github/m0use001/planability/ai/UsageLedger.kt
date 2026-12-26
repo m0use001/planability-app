@@ -59,6 +59,36 @@ object UsageLedger {
         return f.readLines().mapNotNull { parseLine(it) }
     }
 
+    /**
+     * 2026-12-24：**该会话最近一轮 main 请求的前缀缓存命中率**（0..100；没有返回 -1）。
+     *
+     * 为什么需要：`ChatUiState.cacheHitPct` 是进程内内存态，**重进会话/App 重启即归 -1**，
+     * 上下文面板的「最近一轮缓存命中」就变成「暂无数据」（用户：「重进会话把缓存命中率
+     * 覆盖了，又显示不出来了」）。台账 usage.jsonl 本来就有逐请求的 tokensIn/cachedTokens，
+     * 从那里读回上一轮的真实命中率才是持久真源（不另造 KV、不写假 0：没有 cachedTokens
+     * 的行跳过；没上报就没有数据）。
+     *
+     * 纯函数（喂行序列即可单测）。
+     */
+    fun lastHitPct(lines: Sequence<String>, sessionId: Long): Int {
+        var last = -1
+        for (line in lines) {
+            val e = parseLine(line) ?: continue
+            if (e.session != sessionId || e.slot != "main") continue
+            val tin = e.tokensIn ?: 0
+            val cached = e.cachedTokens
+            if (tin > 0 && cached != null) last = (cached * 100 / tin).coerceIn(0, 100)
+        }
+        return last
+    }
+
+    /** 运行时入口：从 usage.jsonl 读 [lastHitPct]（文件不存在/读失败返回 -1） */
+    suspend fun lastHitPctForSession(sessionId: Long): Int {
+        val f = File(Graph.appContext.filesDir, "ai_usage/usage.jsonl")
+        if (!f.exists()) return -1
+        return runCatching { f.useLines { lastHitPct(it, sessionId) } }.getOrDefault(-1)
+    }
+
     /** 一个会话的累计 token（输入+输出，含摘要/起名/救援——那也是这个会话花的钱） */
     suspend fun sessionSpent(sessionId: Long): Long =
         loadEntries().filter { it.session == sessionId }.sumOf { it.totalTokens }

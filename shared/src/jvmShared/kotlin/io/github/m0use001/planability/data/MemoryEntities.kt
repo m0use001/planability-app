@@ -165,11 +165,15 @@ interface MemoryDao {
     // 2026-11-26（小说会话事故）：工作层原来**不分项目**——别的项目的 handoff 每轮
     // 都注入到当前会话，模型于是把「军训/线代/体测」这些别的项目的进度当成可删条目
     // 列进清单。现在按会话作用域过滤：scope<0（助理中枢）全库；否则只留
-    // 本项目 + 全局(0) + 常驻索引(inIndex=1)。handoff 也只在**本项目**内可见。
+    // 本项目 + 全局(0) + 常驻索引(inIndex=1)。
+    // 2026-12-24：**handoff 写入时 inIndex=1**，上面的 `OR inIndex = 1` 豁免把
+    // **别的项目的 handoff 也全放行了**（用户实报：微积分新会话让 AI 读交接记忆，
+    // 它把所有项目的交接记忆全列出来问要哪个）。handoff 必须只在**本项目**内可见：
+    // 常驻豁免收窄成 `inIndex = 1 AND type != 'handoff'`。
     @Query(
         "SELECT * FROM memories WHERE isDeleted = 0 AND (inIndex = 1 OR type = 'handoff') " +
             "AND (invalidAt = 0 OR invalidAt > :now) AND supersededBy = 0 " +
-            "AND (:scope < 0 OR projectId = :scope OR projectId = 0 OR inIndex = 1) " +
+            "AND (:scope < 0 OR projectId = :scope OR projectId = 0 OR (inIndex = 1 AND type != 'handoff')) " +
             "ORDER BY importance DESC, updatedAt DESC LIMIT :limit"
     )
     suspend fun workingLayer(limit: Int, now: Long, scope: Long): List<MemoryEntity>
@@ -177,7 +181,7 @@ interface MemoryDao {
     @Query(
         "SELECT COUNT(*) FROM memories WHERE isDeleted = 0 AND (inIndex = 1 OR type = 'handoff') " +
             "AND (invalidAt = 0 OR invalidAt > :now) AND supersededBy = 0 " +
-            "AND (:scope < 0 OR projectId = :scope OR projectId = 0 OR inIndex = 1)"
+            "AND (:scope < 0 OR projectId = :scope OR projectId = 0 OR (inIndex = 1 AND type != 'handoff'))"
     )
     suspend fun countWorking(now: Long, scope: Long): Int
 
@@ -197,7 +201,7 @@ interface MemoryDao {
      */
     @Query(
         "SELECT * FROM memories WHERE name = :name AND " +
-            "(projectId = :projectId OR projectId = 0 OR inIndex = 1) " +
+            "(projectId = :projectId OR projectId = 0 OR (inIndex = 1 AND type != 'handoff')) " +
             "ORDER BY CASE WHEN projectId = :projectId THEN 0 WHEN projectId = 0 THEN 1 ELSE 2 END " +
             "LIMIT 1"
     )

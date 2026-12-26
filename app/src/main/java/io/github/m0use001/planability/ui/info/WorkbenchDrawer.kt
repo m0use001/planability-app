@@ -108,14 +108,9 @@ internal fun WorkbenchDrawerContent(
     onModelHub: () -> Unit = {},
     // 能力设置与插件设置已合并成「工具与扩展」Hub 的第一 tab
     onAiCapability: () -> Unit = {},
-    // AI 能力体检（2026-11-05 用户「一次踩一个坑」整改：出门学习前 30 秒查一遍能力是否可用）
-    onAiHealth: () -> Unit = {},
-    onMcp: () -> Unit = {},
     onCommands: () -> Unit = {},
     onImport: () -> Unit = {},
     onVoice: () -> Unit = {},
-    // v19.33：phone use 的 AI 可视/可操作区域
-    onPhoneUseRegion: () -> Unit = {},
     // 图表全局默认设置（用户要求入口紧贴「能力设置」正下方）
     onChartDefaults: () -> Unit = {},
     // v18.1：自动化文件夹（每个任务一个夹，叶子=它的 AI 会话）
@@ -737,7 +732,6 @@ internal fun WorkbenchDrawerContent(
             // 不压成一行 6 tab 的原因：切换器必然超宽，且"本体/扩展"是两种心智。
             DrawerActionRow(AppIcons.Setting.Model, "模型与智能体") { onModelHub() }
             DrawerActionRow(AppIcons.Setting.AiCapability, "工具与扩展") { onAiCapability() }
-            DrawerActionRow(AppIcons.Setting.Health, "AI 能力体检") { onAiHealth() }
         }
     }
 

@@ -55,7 +55,9 @@ class ChatScrollPerfGuardTest {
     fun `Content 分片必须走节流版不是即时 updateStateRow`() {
         // 主 SSE 路径那处（roundContent 累加处）；文件里还有另一处压缩/摘要路径的
         // 一行式 when 分支，不在本次节流范围。
-        val idx = chatEngine.indexOf("roundContent += ev.text")
+        // 2026-12-25 掉帧根修：+= 改 StringBuilder.append（每 token 主线程 O(L) 拷贝 → 摊还 O(1)），
+        // 只在 55ms/600ms 节流提交点 toString()。守卫同步升级到新契约。
+        val idx = chatEngine.indexOf("roundContent.append(ev.text)")
         assertTrue("找不到主 Content 分支", idx >= 0)
         val branch = chatEngine.substring(idx, (idx + 400).coerceAtMost(chatEngine.length))
         assertTrue("Content 分支必须调 flushStateRowThrottled，不能裸调 updateStateRow\n$branch",
@@ -66,7 +68,7 @@ class ChatScrollPerfGuardTest {
 
     @Test
     fun `Reasoning 分片必须走节流版`() {
-        val idx = chatEngine.indexOf("roundReasoning += ev.text")
+        val idx = chatEngine.indexOf("roundReasoning.append(ev.text)")
         assertTrue("找不到主 Reasoning 分支", idx >= 0)
         val branch = chatEngine.substring(idx, (idx + 400).coerceAtMost(chatEngine.length))
         assertTrue("Reasoning 分支必须调 flushStateRowThrottled\n$branch",

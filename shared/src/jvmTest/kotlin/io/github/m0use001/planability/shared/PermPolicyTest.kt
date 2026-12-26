@@ -41,7 +41,8 @@ class PermPolicyTest {
         // 「自动执行」= 只放行自家业务数据；这两条是它与「完全访问」的本质差别。
         // （◆ / ◆ 已随 2026-11-26 开源根治移入设备包注册集——
         //   由下面的注册测试单独断言，shared 内置表不再硬编码它们。）
-        listOf("fs_write_text", "mcp_connect").forEach { t ->
+        // 2026-12-22 删 MCP（mcp_connect 不再登记）；文件面仍不在自动档
+        listOf("fs_write_text").forEach { t ->
             assertFalse(t in PermPolicy.AUTO_TOOLS, "$t 不该自动放行")
             assertTrue(t in PermPolicy.WRITE_TOOLS, "$t 必须登记进写表")
         }

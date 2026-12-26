@@ -514,6 +514,8 @@ private fun AssistantEditorPage(
         mutableStateOf(AgentCard.parse(assistant.card, assistant.systemPrompt))
     }
     var showLore by remember(assistant.id) { mutableStateOf(false) }
+    // 2026-12-20：文风反面示例专门页（原「文风示例」输入框替换为此入口）
+    var showAntiExamples by remember(assistant.id) { mutableStateOf(false) }
     // v56：导出结果提示（路径或失败原因）；null = 还没点过
     var exportPath by remember(assistant.id) { mutableStateOf<String?>(null) }
 
@@ -541,6 +543,17 @@ private fun AssistantEditorPage(
             }
             onDismiss()
         }
+    }
+
+    // 专门页：同窗口内切页（不新开 Dialog），返回即回编辑页，card 状态原样保留
+    if (showAntiExamples) {
+        StyleAntiExamplesPage(
+            entries = card.styleAntiExamples,
+            onChange = { card = card.copy(styleAntiExamples = it) },
+            onDismiss = { showAntiExamples = false },
+            embedded = embedded,
+        )
+        return
     }
 
     Scaffold(
@@ -598,7 +611,10 @@ private fun AssistantEditorPage(
                 value = slogan, onValueChange = { slogan = it },
                 label = { Text("一句话介绍") }, singleLine = true, modifier = Modifier.fillMaxWidth()
             )
-            CardSections(card = card, onCard = { card = it })
+            CardSections(
+                card = card, onCard = { card = it },
+                onOpenAntiExamples = { showAntiExamples = true },
+            )
             if (assistant.id != 0L) {
                 TextButton(onClick = { showLore = true }) { Text("管理设定卡（世界书）") }
             }
@@ -640,9 +656,152 @@ private fun AssistantEditorPage(
     if (showLore) LoreManagerDialog(assistantId = assistant.id, onDismiss = { showLore = false })
 }
 
-/** 卡编辑区：人设 / 文风示例 / 收尾禁令 / 深度注 / 脚手架 / 温度。 */
+/**
+ * 文风反面示例专门页（2026-12-20 用户指令）：把用户觉得「AI 味」的反面教材一条一条
+ * 粘贴进来（列表式，可逐条添加/编辑/删除，确认删除防误触）。存 [AgentCard.styleAntiExamples]，
+ * ContextEngine 以【文风反面示例（禁止模仿）】块注入 system。
+ *
+ * 同窗口页内切页（不新开 Dialog）：embedded=右板嵌入形态（透明底 + BoardSubHeader），
+ * 否则独立全屏（TopAppBar）。系统返回 = 回编辑页。
+ */
 @Composable
-private fun CardSections(card: AgentCard, onCard: (AgentCard) -> Unit) {
+private fun StyleAntiExamplesPage(
+    entries: List<String>,
+    onChange: (List<String>) -> Unit,
+    onDismiss: () -> Unit,
+    embedded: Boolean = false,
+) {
+    val haptics = LocalHaptics.current
+    var editingIndex by remember { mutableStateOf<Int?>(null) } // -1 = 新增；>=0 = 编辑第 n 条
+    var draft by remember { mutableStateOf("") }
+    var confirmDeleteIndex by remember { mutableStateOf<Int?>(null) }
+    BackHandler(onBack = onDismiss)
+
+    Scaffold(
+        containerColor = if (embedded) androidx.compose.ui.graphics.Color.Transparent
+        else MaterialTheme.colorScheme.background,
+        contentWindowInsets = if (embedded)
+            androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+        else androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
+        topBar = {
+            if (embedded) {
+                io.github.m0use001.planability.ui.common.BoardSubHeader(
+                    title = "文风反面示例",
+                    onBack = onDismiss,
+                )
+            } else {
+                TopAppBar(
+                    title = { Text("文风反面示例", fontWeight = FontWeight.Bold) },
+                    navigationIcon = {
+                        IconButton(onClick = { haptics.perform(HapticEngine.Kind.Tap); onDismiss() }) {
+                            Icon(AppIcons.Nav.Back, "返回", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                )
+            }
+        },
+    ) { pad ->
+        Column(
+            Modifier.fillMaxSize()
+                .padding(pad)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                "把你觉得「AI 味」的反面教材一条一条贴进来（套话腔、排比堆砌、过度总结……）。模型会被明确要求不要模仿这些写法。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            entries.forEachIndexed { i, ex ->
+                androidx.compose.material3.Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "反面示例 ${i + 1}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { editingIndex = i; draft = ex }) { Text("编辑") }
+                            TextButton(onClick = { confirmDeleteIndex = i }) {
+                                Text("删除", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        Text(ex, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+            if (entries.isEmpty()) {
+                EmptyHint("还没有反面示例\n点下方按钮粘贴第一条")
+            }
+            androidx.compose.material3.OutlinedButton(
+                onClick = { editingIndex = -1; draft = "" },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("＋ 添加反面示例") }
+            Spacer(Modifier.height(48.dp))
+        }
+    }
+
+    editingIndex?.let { idx ->
+        AlertDialog(
+            modifier = Modifier.motionEnter(),
+            onDismissRequest = { editingIndex = null },
+            title = { Text(if (idx < 0) "添加反面示例" else "编辑反面示例") },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    label = { Text("粘贴一条反面教材") },
+                    minLines = 4,
+                    maxLines = 12,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = draft.isNotBlank(),
+                    onClick = {
+                        val text = draft.trim()
+                        editingIndex = null
+                        if (text.isNotBlank()) {
+                            haptics.perform(HapticEngine.Kind.Success)
+                            onChange(
+                                if (idx < 0) entries + text
+                                else entries.toMutableList().also { it[idx] = text }
+                            )
+                        }
+                    },
+                ) { Text("确定") }
+            },
+            dismissButton = { TextButton(onClick = { editingIndex = null }) { Text("取消") } },
+        )
+    }
+
+    confirmDeleteIndex?.let { idx ->
+        AlertDialog(
+            modifier = Modifier.motionEnter(),
+            onDismissRequest = { confirmDeleteIndex = null },
+            title = { Text("删除反面示例") },
+            text = { Text("确定删除第 ${idx + 1} 条反面示例？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteIndex = null
+                    onChange(entries.toMutableList().also { if (idx in it.indices) it.removeAt(idx) })
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteIndex = null }) { Text("取消") } },
+        )
+    }
+}
+
+/** 卡编辑区：人设 / 文风反面示例（专门页入口）/ 收尾禁令 / 深度注 / 脚手架 / 温度。 */
+@Composable
+private fun CardSections(card: AgentCard, onCard: (AgentCard) -> Unit, onOpenAntiExamples: () -> Unit = {}) {
     val hint = MaterialTheme.typography.labelSmall
     val hintColor = MaterialTheme.colorScheme.onSurfaceVariant
     OutlinedTextField(
@@ -670,11 +829,16 @@ private fun CardSections(card: AgentCard, onCard: (AgentCard) -> Unit) {
         Text(it, style = hint, color = if (it.startsWith("⚠")) MaterialTheme.colorScheme.error else hintColor)
     }
     Spacer(Modifier.height(8.dp))
-    OutlinedTextField(
-        value = card.styleExamples, onValueChange = { onCard(card.copy(styleExamples = it)) },
-        label = { Text("文风示例（教文风，比形容词管用）") }, minLines = 2, maxLines = 6,
-        modifier = Modifier.fillMaxWidth()
-    )
+    // 2026-12-20 用户：原「文风示例」输入框替换为「文风反面示例」按钮 → 专门页面逐条粘贴反面教材
+    androidx.compose.material3.OutlinedButton(
+        onClick = onOpenAntiExamples,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            "文风反面示例" + if (card.styleAntiExamples.isNotEmpty()) "（${card.styleAntiExamples.size} 条）" else ""
+        )
+    }
+    Text("把你觉得「AI 味」的段落一条一条贴进去，模型会被明确要求不要模仿这些写法。", style = hint, color = hintColor)
     Spacer(Modifier.height(8.dp))
     OutlinedTextField(
         value = card.postHistory, onValueChange = { onCard(card.copy(postHistory = it)) },

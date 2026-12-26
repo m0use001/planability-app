@@ -32,7 +32,9 @@ internal object ROutabilitySeed {
     private const val KV_ON = "routability.enabled"
     private const val KV_UPSTREAMS = "routability.upstreams"
     private const val KV_DELETED = "routability.deleted"
-    private const val SEED_VERSION = "1"
+    // 2026-12-24 v2：同步网关 config.json 12-23 新增模型（ensureRoutabilityProvider 按
+    // MODEL_ROUTES.keys 幂等补插，升版本才会对**已装机**的旧数据库执行补插）
+    private const val SEED_VERSION = "3"
 
     /** 种子版本（配置表变了就 +1，触发重新播种） */
     private const val KV_VERSION = "routability.seedVersion"
@@ -79,7 +81,8 @@ internal object ROutabilitySeed {
             "modelscope2" to BuildConfig.MODELSCOPE_KEY2,
             "openrouter" to BuildConfig.OPENROUTER_KEY,
             "cloudflare" to BuildConfig.CLOUDFLARE_KEY,
-            "amd" to BuildConfig.AMD_KEY
+            "amd" to BuildConfig.AMD_KEY,
+            "tokenhub" to BuildConfig.TOKENHUB_KEY
         )
         return pairs.mapNotNull { (id, k) ->
             val v = k.trim()

@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import type { Memory, Store } from '../store/store';
 import type { MemoryLog } from './memory-log';
 import type { UndoStack } from './undo';
+import type { SharedTool } from './shared-memory';
 
 export type Risk = 'auto' | 'confirm' | 'danger';
 
@@ -330,11 +331,17 @@ export function registerPlanabilityTools(
 	enabledDomains: Set<string> | null = null,
 	/** Extend-domain tools (assistants / skills / MCP). Optional so the core registry still builds
 	 *  without them; omitted means those tools simply are not registered. */
-	extend: ExtendToolDeps | null = null
+	extend: ExtendToolDeps | null = null,
+	/** Cross-software shared project memory (phone / PC / DSH). Optional for tests. */
+	shared: SharedTool[] | null = null
 ): ToolRegistry {
 	const { memLog, workspaceRoot, settle } = memDeps;
 	const settleCurrentTurn = settle;
 	const reg = new ToolRegistry();
+	if (shared) {
+		reg.setDomain('memory');
+		for (const t of shared) { reg.register(t as any); }
+	}
 	const def = (
 		name: string, risk: Risk, description: string, inputSchema: Record<string, unknown>,
 		invoke: (input: any) => Promise<string>

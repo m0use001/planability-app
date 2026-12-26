@@ -21,6 +21,11 @@ data class AgentCard(
     val persona: String = "",
     /** 文风示例（示例段落/对照稿，教文风比形容词清单有效） */
     val styleExamples: String = "",
+    /**
+     * 文风反面示例（用户明确反感的「AI 味」段落，逐条粘贴的列表）。
+     * 由编辑页专门的「文风反面示例」页维护；ContextEngine 以【文风反面示例（禁止模仿）】块注入。
+     */
+    val styleAntiExamples: List<String> = emptyList(),
     /** 收尾禁令（注入在聊天记录之后，贴生成点） */
     val postHistory: String = "",
     /** 深度注正文（卡级方向舵） */
@@ -47,6 +52,7 @@ data class AgentCard(
         put("schema", schema)
         put("persona", persona)
         put("styleExamples", styleExamples)
+        put("styleAntiExamples", org.json.JSONArray(styleAntiExamples))
         put("postHistory", postHistory)
         put("depthPrompt", JSONObject().apply {
             put("text", depthText)
@@ -85,6 +91,9 @@ data class AgentCard(
     fun rendered(charName: String, userName: String = "我"): AgentCard = copy(
         persona = io.github.m0use001.planability.ai.card.CardMacros.expand(persona, charName, userName),
         styleExamples = io.github.m0use001.planability.ai.card.CardMacros.expand(styleExamples, charName, userName),
+        styleAntiExamples = styleAntiExamples.map {
+            io.github.m0use001.planability.ai.card.CardMacros.expand(it, charName, userName)
+        },
         postHistory = io.github.m0use001.planability.ai.card.CardMacros.expand(postHistory, charName, userName),
         depthText = io.github.m0use001.planability.ai.card.CardMacros.expand(depthText, charName, userName),
         greeting = io.github.m0use001.planability.ai.card.CardMacros.expand(greeting, charName, userName),
@@ -149,6 +158,11 @@ data class AgentCard(
                     schema = o.optInt("schema", 1),
                     persona = o.optString("persona", "").ifBlank { fallbackSystemPrompt },
                     styleExamples = o.optString("styleExamples", ""),
+                    styleAntiExamples = o.optJSONArray("styleAntiExamples")?.let { arr ->
+                        (0 until arr.length()).mapNotNull { i ->
+                            arr.optString(i).trim().takeIf { it.isNotEmpty() }
+                        }
+                    } ?: emptyList(),
                     postHistory = o.optString("postHistory", ""),
                     depthText = d?.optString("text", "") ?: "",
                     depth = (d?.optInt("depth", 4) ?: 4).coerceIn(0, 200),

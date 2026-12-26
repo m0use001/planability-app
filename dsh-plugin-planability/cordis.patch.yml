@@ -1,0 +1,3 @@
+- insert:
+    - id: planability-memory
+      name: dsh-plugin-planability

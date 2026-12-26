@@ -130,7 +130,9 @@ fun ToolsHub(onDone: () -> Unit) {
     var restored by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        Graph.settings.kvGet(KEY_TOOLS_TAB)?.toIntOrNull()?.takeIf { it in 0..2 }?.let { tab = it }
+        // 2026-12-22 删 MCP tab：旧 0=能力与插件 1=MCP 2=命令 → 新 0=能力与插件 1=命令
+        val old = Graph.settings.kvGet(KEY_TOOLS_TAB)?.toIntOrNull()
+        tab = if (old == 2) 1 else 0
         restored = true
     }
     LaunchedEffect(tab, restored) {
@@ -152,7 +154,7 @@ fun ToolsHub(onDone: () -> Unit) {
     val switcher: @Composable () -> Unit = {
         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)) {
             AppButtonGroup(
-                options = listOf("能力与插件", "MCP", "命令"),
+                options = listOf("能力与插件", "命令"),
                 selectedIndex = tab,
                 onSelect = { tab = it },
                 animatedIndex = tabSlide.value,
@@ -166,13 +168,6 @@ fun ToolsHub(onDone: () -> Unit) {
         when (tab) {
             0 -> PluginMarketScreen(
                 onDone = onDone, mode = 0, topSwitcher = switcher, insideOverlay = true
-            )
-            1 -> AutomationScreen(
-                onDone = onDone,
-                initialTab = 1,          // 1=MCP，见 AutomationScreen 的 tab 表
-                topSwitcher = switcher,
-                insideOverlay = true,
-                hideTabs = true          // 别叠两层 tab
             )
             else -> MemoryScreen(
                 onDone = onDone,

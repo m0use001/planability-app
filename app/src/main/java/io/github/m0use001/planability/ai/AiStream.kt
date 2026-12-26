@@ -142,6 +142,11 @@ internal fun finishReasonError(reason: String?): String? = when (reason) {
         "输出被截断：模型到达输出上限（finish_reason=$reason）。" +
             "这次生成不完整，可点「重新生成」，或把要求拆小。"
     "content_filter" -> "输出被安全策略截断（finish_reason=content_filter）。"
+    // 2026-12-26 端侧：开了思考档但模型想完就停、没给出回答（LFM3-1.7B 实测常见）。
+    // 以前思考文本被当成回答落库且 status=done，用户看到「半截 CoT 就断了」还没有任何提示。
+    "no_answer" ->
+        "端侧模型只输出了思考过程、没有给出回答（思考档下小模型常这样）。" +
+            "可点「重新生成」，或把思考档调到「关」再问一次。"
     else -> null
 }
 
@@ -301,6 +306,15 @@ sealed interface StreamEvent {
 
     /** 失败（HTTP 错误/网络错误/解析中断） */
     data class Failed(val message: String) : StreamEvent
+
+    /**
+     * 2026-12-24：**进度信号**（不进正文，只更新 UI 状态行）。
+     * 池调度在换号/等待限流窗口时原来完全静默——用户发消息后几十秒没有任何
+     * 反馈，看起来像"卡死/无法暂停"。RoutedStream 在每个等待/换号点发一条，
+     * ChatEngine 写进 ChatUiState.progressLine（输入区进度槽显示），用户能看到
+     * 「账号1 失败，换账号2…」「限流等待 12s」——并知道没卡死、可以点停止。
+     */
+    data class Progress(val text: String) : StreamEvent
 }
 
 /**
@@ -332,7 +346,45 @@ object ThinkingLevels {
     /** 滑条落位；旧 "on" 语义=默认力度（DeepSeek 默认 effort=high）→ 落在 high */
     fun sliderIndex(level: String): Int =
         ALL.indexOf(if (level == "on") "high" else level).coerceAtLeast(0)
+
+    /**
+     * 端侧统一为 Non-reasoning / Low / Medium / High / Ultra。
+     * 后四档都开启思考，上下文由 LocalProfile 决定；旧值由 migrateLocalProfile 归一。
+     */
+    fun levelsFor(local: Boolean): List<String> =
+        if (local) io.github.m0use001.planability.ai.local.LocalProfile.entries.map { it.id } else ALL
+
+    fun sliderIndexFor(level: String, local: Boolean): Int =
+        if (local) {
+            // 2026-12-09：新档 id（ultra-64/ultra-128）直接按枚举序；旧值才走迁移归一
+            val p = io.github.m0use001.planability.ai.local.LocalProfile.of(level)
+                ?: io.github.m0use001.planability.ai.local.migrateLocalProfile(level)
+            p.ordinal
+        } else sliderIndex(level)
+
+    fun labelFor(level: String, local: Boolean): String =
+        if (local) io.github.m0use001.planability.ai.local.migrateLocalProfile(level).id
+        else label(level)
+
+    /** 本地专属档位（non-reasoning/medium/ultra）切回云端时归一为自适应；off/''/low/high/max 原样保留。 */
+    fun cloudLevelOf(level: String): String =
+        if (level == "non-reasoning" || level == "medium" || level == "ultra") "" else level
 }
+
+/**
+ * 云端端点拒绝「客户端工具 + 思考关」组合时，是否翻回自适应重发一次。
+ *
+ * 2026-12-14 真机 400（deepseek-flash）：`tools: client tools can only be used
+ * together with deepseek_web_search in thinking mode`——DeepSeek flash 系不允许
+ * 关思考还带客户端工具；自适应=不发思考参数（服务端默认），是已知可跑态。
+ * 纯函数钉判据，可单测；命中后调用侧要**在正文顶部落一行说明**，不静默覆盖用户选择。
+ */
+internal fun shouldRetryThinkingOn(
+    code: Int, errText: String, localTarget: Boolean,
+    thinking: String, hasTools: Boolean, alreadyUsed: Boolean
+): Boolean = !localTarget && !alreadyUsed && code in 400..499 &&
+    (thinking == "off" || thinking == "non-reasoning") && hasTools &&
+    errText.contains("thinking mode", ignoreCase = true)
 
 /** 把思考档位翻译进 openai 兼容请求体（档位→参数契约钉在这，可单测） */
 internal fun applyOpenAiThinking(b: JSONObject, thinking: String, baseUrl: String) {
@@ -340,11 +392,18 @@ internal fun applyOpenAiThinking(b: JSONObject, thinking: String, baseUrl: Strin
     // 力度档只对支持 effort 的端点（DeepSeek 官方）发 reasoning_effort，
     // 其它 openai 兼容端点退化为 thinking enabled（=旧「开」，GLM 认识；MiMo 忽略未知字段）。
     when (thinking) {
-        "off" -> b.put("thinking", JSONObject().put("type", "disabled"))
+        "off", "non-reasoning" -> b.put("thinking", JSONObject().put("type", "disabled"))
         "on" -> b.put("thinking", JSONObject().put("type", "enabled"))
         "low", "high", "max" ->
             if (ThinkingLevels.supportsEffort(baseUrl)) b.put("reasoning_effort", thinking)
             else b.put("thinking", JSONObject().put("type", "enabled"))
+        // 端侧档名随会话模型切换可能带到云端：映射到最近的 DeepSeek 档，
+        // 非 effort 端点仍只退化为 enabled，不发未知 effort 值。
+        "medium", "ultra" -> {
+            val effort = if (thinking == "medium") "high" else "max"
+            if (ThinkingLevels.supportsEffort(baseUrl)) b.put("reasoning_effort", effort)
+            else b.put("thinking", JSONObject().put("type", "enabled"))
+        }
     }
 }
 
@@ -384,7 +443,13 @@ object SseTransport {
          * true = 本次会话强制带服务端联网工具；false = 本次会话不带。
          * 只有 DeepSeek 端点且最终为 true 时才真的往 tools 里塞。
          */
-        webSearch: Boolean? = null
+        webSearch: Boolean? = null,
+        /**
+         * 2026-12-14：端点拒绝「工具 + 思考关」时翻回自适应重发（本轮内生效）。
+         * 这个回调让上层把会话思考档一起落成自适应——否则每一轮都要先吃一次 400 再重发。
+         * 不传=只在本轮重发（会话档位保持用户原选）。
+         */
+        onThinkingFallback: (() -> Unit)? = null
     ): Flow<StreamEvent> = callbackFlow {
         val c = cfg
         // DeepSeek 系的思考模式对 tool 轮校验最严（见 toApiMessages 注释）：缺 reasoning 就 400
@@ -397,6 +462,29 @@ object SseTransport {
         val anthropic = c.apiFormat == "anthropic"
         val url = if (anthropic) anthropicUrl(c.baseUrl)
         else c.baseUrl.trimEnd('/') + "/chat/completions"
+        // 2026-12-09：端侧模型的**工具调用能力**闸（PC 端实测「有几个小模型根本不支持工具调用」）。
+        // 给不支持的模型发 tools：端侧引擎要么 400、要么把工具说明当正文胡写。
+        // 判定=请求打的是本地引擎（127.0.0.1:18181）且该模型探针/目录标注为不支持 → 整个
+        // tools 数组不发（工具循环自然失效，模型按纯对话走）。
+        val localTarget = c.baseUrl.contains("127.0.0.1:18181") || c.baseUrl.contains("localhost:18181")
+        // 首次用某端侧模型：先跑一次工具调用探针（结果落 local-toolcap.txt，之后零开销）
+        if (localTarget) {
+            runCatching {
+                io.github.m0use001.planability.ai.local.LocalEngine.ensureToolCapProbed(
+                    io.github.m0use001.planability.data.Graph.appContext, c.modelName
+                )
+            }
+        }
+        val localToolCap = localTarget &&
+            !io.github.m0use001.planability.ai.local.LocalEngine.toolCallingSupported(
+                io.github.m0use001.planability.data.Graph.appContext, c.modelName
+            )
+        if (localToolCap) {
+            android.util.Log.i(
+                "AiStream",
+                "端侧模型 ${c.modelName} 探针未证实工具调用 → 本次请求不带 tools"
+            )
+        }
         // 诊断（2026-11-05）：端侧引擎报 `Input prompt too long` 时，先看这里——
         // 实际发出的消息条数与字符数，能立刻分出"输入真超长"还是"服务端模型名/参数不对"。
         android.util.Log.d(
@@ -406,7 +494,7 @@ object SseTransport {
         // 2026-11-10 图片直通：user 消息里带 attachments 图片引用 = 这次请求含图
         val hadImages = messages.any { it.role == "user" && ImageAttach.imageRefsIn(it.content).isNotEmpty() }
 
-        fun buildBody(stripImages: Boolean): JSONObject {
+        fun buildBody(stripImages: Boolean, dropTools: Boolean = false, forceThinking: String? = null): JSONObject {
             // 2026-11-11：exports/ 虚拟前缀要在有会话目录的调用侧解析（见 ImageAttach.dataUrl）
             val imgLoader: (String) -> String? =
                 if (exportDir != null) ({ rel -> ImageAttach.dataUrl(rel, exportDir) })
@@ -434,7 +522,12 @@ object SseTransport {
                         toApiMessages(messages, echoEmptyReasoning = echoEmptyReasoning,
                             imageLoader = imgLoader, includeImages = !stripImages)
                     )
-                if (tools != null && tools.length() > 0) b.put("tools", tools)
+                // 2026-12-08 真机 400「tools: 'deepseek_web_search' can only be declared once」：
+                // 原来直接把上层 tools 数组**按引用**放进 body，随后又往里追加服务端工具——
+                // 重试/重发第二次构造时同一数组已含上一份 → 同名工具声明两次。深拷贝隔离副作用。
+                if (tools != null && tools.length() > 0 && !localToolCap && !dropTools) {
+                    b.put("tools", org.json.JSONArray(tools.toString()))
+                }
                 // 2026-11-14：DeepSeek 服务端工具透传（全家桶应用 API）——云能力开且
                 // 当前就是 DeepSeek 端点时，把 deepseek_web_search / deepseek_read_url 塞进
                 // tools 数组（type-only）。执行发生在 DeepSeek 服务端（引用随响应下发），
@@ -456,10 +549,54 @@ object SseTransport {
                         } else io.github.m0use001.planability.ai.ptl.DeepSeekCloud.serverToolTypes()
                     if (serverTools.isNotEmpty()) {
                         val arr = b.optJSONArray("tools") ?: org.json.JSONArray().also { b.put("tools", it) }
-                        for (t in serverTools) arr.put(org.json.JSONObject().put("type", t))
+                        for (t in serverTools) {
+                            // 2026-12-08 去重：数组里已有同 type（上层透传/历史构造残留）就跳过，
+                            // 否则 DeepSeek 400「tools: 'xxx' can only be declared once」。
+                            var exists = false
+                            for (i in 0 until arr.length()) {
+                                if (arr.optJSONObject(i)?.optString("type") == t) { exists = true; break }
+                            }
+                            if (!exists) arr.put(org.json.JSONObject().put("type", t))
+                        }
                     }
                 }
-                applyOpenAiThinking(b, thinking, c.baseUrl)
+                // 2026-12-26 端侧「说一半断」根修之一：OpenAI 分支此前**从不带 max_tokens**，
+                // 端侧 server 缺省 512 → 思考一长回答就掐、还谎报 stop（18181 实测：正文停在
+                // 「### 2.」而 finish_reason=stop）。本地请求显式给到引擎上限 4096；云端不变。
+                if (localTarget) b.put("max_tokens", 4096)
+                applyOpenAiThinking(b, forceThinking ?: thinking, c.baseUrl)
+                // CacheProbe-2（2026-12-19）：body 级取证——第一轮 cached 恒 4480 但
+                // sys/tools/history 三段 CRC 稳定（ChatEngine 探针），必须看 wire 上
+                // 每段的字节量才能算出 4480 到底覆盖到哪里。
+                run {
+                    val wire = b.optJSONArray("messages")
+                    val lens = StringBuilder()
+                    if (wire != null) {
+                        for (i in 0 until wire.length()) {
+                            val o = wire.optJSONObject(i) ?: continue
+                            lens.append(' ').append(o.optString("role").take(4)).append('=')
+                                .append(o.opt("content")?.toString()?.length ?: 0)
+                        }
+                    }
+                    android.util.Log.i(
+                        "CacheProbe",
+                        "body sys=" + (b.optJSONArray("messages")?.optJSONObject(0)
+                            ?.optString("content")?.length ?: 0)
+                            + " toolsN=" + (b.optJSONArray("tools")?.length() ?: 0)
+                            + " thinking=" + (b.opt("reasoning_effort")?.toString()
+                            ?: b.optJSONObject("thinking")?.toString() ?: "-")
+                            + lens
+                    )
+                    // 2026-12-19 终极取证：真实 body 落盘（cache-probe 目录），
+                    // PC 端原样重放定位断点。只落首轮（消息数≤3）的。
+                    if ((b.optJSONArray("messages")?.length() ?: 0) <= 3) {
+                        runCatching {
+                            val dir = java.io.File(io.github.m0use001.planability.data.Graph.appContext.filesDir, "cache-probe")
+                            dir.mkdirs()
+                            java.io.File(dir, "last_body.json").writeText(b.toString())
+                        }
+                    }
+                }
                 b
             }
         }
@@ -483,6 +620,9 @@ object SseTransport {
         // 指令原样保留，模型自己走 OCR 兜底。纯文本请求行为不变（hadImages=false 不重试）。
         var gotOutput = false
         var strippedRetryUsed = false
+        var noToolsRetryUsed = false
+        // 2026-12-14：云端端点拒绝「工具 + 思考关」时翻回自适应重发（见 shouldRetryThinkingOn）
+        var thinkingRetryUsed = false
         val currentCall = java.util.concurrent.atomic.AtomicReference<Call?>(null)
 
         // 2026-11-09 真机事故「已工作939秒」：用户重试后，工具 16:27:07 失败 → 模型流
@@ -526,6 +666,54 @@ object SseTransport {
                                 strippedRetryUsed = true
                                 android.util.Log.w("AiStream", "端点拒绝带图请求(${resp.code})，剥图重发")
                                 fire(buildBody(stripImages = true))
+                                return
+                            }
+                            // 2026-12-09：端侧模型不支持工具调用时的兜底——端点报 4xx 且
+                            // 错误文本点名 tools/function（如 "tools: not supported"）→ 去掉
+                            // tools 数组重发一次（探针漏判/引擎版本差异时的自愈路径）。
+                            if (localTarget && !gotOutput && resp.code in 400..499 &&
+                                !noToolsRetryUsed &&
+                                (errText.contains("tool", ignoreCase = true) ||
+                                    errText.contains("function", ignoreCase = true))
+                            ) {
+                                noToolsRetryUsed = true
+                                android.util.Log.w(
+                                    "AiStream",
+                                    "端侧模型拒绝 tools(${resp.code})，去工具重发一次：${errText.take(120)}"
+                                )
+                                fire(buildBody(stripImages = hadImages && strippedRetryUsed, dropTools = true))
+                                return
+                            }
+                            // 2026-12-14 真机 400（deepseek-flash / api.deepseek.com）：
+                            // 「tools: client tools can only be used together with
+                            // deepseek_web_search in thinking mode」——云端端点不允许
+                            // 「关思考 + 客户端工具」同发。自适应=不发思考参数（服务端默认），
+                            // 是已知可跑态 → 翻回自适应重发一次。
+                            // **不静默覆盖用户的选择**：正文顶部落一行说明（随回复落库留痕）。
+                            if (shouldRetryThinkingOn(
+                                    resp.code, errText, localTarget, thinking,
+                                    hasTools = tools != null && tools.length() > 0,
+                                    alreadyUsed = thinkingRetryUsed
+                                )
+                            ) {
+                                thinkingRetryUsed = true
+                                android.util.Log.w(
+                                    "AiStream",
+                                    "端点拒绝工具+思考关(${resp.code})，翻回自适应重发：${errText.take(120)}"
+                                )
+                                trySend(
+                                    StreamEvent.Content(
+                                        "⚠️ 该模型不允许「工具 + 思考关」同发，本轮已按**自适应**重发。\n\n"
+                                    )
+                                )
+                                // 通知上层：把会话思考档一起落成自适应（否则每轮都吃一次 400 再重发）
+                                runCatching { onThinkingFallback?.invoke() }
+                                fire(
+                                    buildBody(
+                                        stripImages = hadImages && strippedRetryUsed,
+                                        forceThinking = ""
+                                    )
+                                )
                                 return
                             }
                             trySend(StreamEvent.Failed("模型接口错误 ${resp.code}：${errText.take(300)}"))

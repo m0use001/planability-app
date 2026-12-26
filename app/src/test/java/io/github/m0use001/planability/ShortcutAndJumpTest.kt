@@ -131,15 +131,15 @@ class ShortcutAndJumpTest {
 
     @Test
     fun `tab 数量与 initialTab 上界一致`() {
-        // 调用方按 0=自动化 1=MCP 2=导入 传 initialTab（ProfileScreens/InfoCenterScreen），
-        // 加 tab 必须**追加**而不是插中间，且上界要跟着走，否则入口错位。
+        // 调用方按 0=自动化 1=导入 2=跳转 传 initialTab（ProfileScreens/InfoCenterScreen）；
+        // 2026-12-22 删 MCP tab 后 MCP 位已移除，导入从 2 → 1。
         assertTrue(
-            "标签顺序应保持 自动化/MCP/导入 在前三个位置",
-            automationScreen.contains("""listOf("自动化", "MCP", "导入", "跳转")""")
+            "标签顺序应保持 自动化/导入/跳转",
+            automationScreen.contains("""listOf("自动化", "导入", "跳转")""")
         )
         assertTrue(
             "initialTab 的上界要跟着标签数走（否则从「我的 → 导入」进来会落在旧上限）",
-            automationScreen.contains("initialTab.coerceIn(0, 3)")
+            automationScreen.contains("initialTab.coerceIn(0, 2)")
         )
     }
 

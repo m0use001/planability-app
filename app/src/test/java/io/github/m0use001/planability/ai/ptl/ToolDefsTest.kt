@@ -36,9 +36,7 @@ class ToolDefsTest {
         val office = ToolRegistry.PLUGINS["office"].orEmpty()
         listOf(
             "file_read_document",   // 读
-            "file_export_document", // 写 docx/xlsx/csv
-            "file_build_deck",      // 生成 pptx
-            "file_edit_deck"        // 改 pptx
+            "file_export_document"  // 写 docx/xlsx/csv（PPT 生成 C2 已删）
         ).forEach {
             assertTrue(
                 "office 能力包漏了「$it」：模型看不到它，只能拿别的工具硬凑，" +

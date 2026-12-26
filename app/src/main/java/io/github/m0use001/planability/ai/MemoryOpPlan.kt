@@ -89,7 +89,11 @@ internal fun parseMemoryOps(arr: JSONArray): List<MemoryOp> {
     val out = ArrayList<MemoryOp>(arr.length())
     for (i in 0 until arr.length()) {
         val o = arr.optJSONObject(i) ?: continue
-        val name = o.optString("name", "").trim().take(40)
+        // 2026-12-16：名字进规范化器（模型爱把「用户 #id」「我在和用户做X」当 name，
+        // 脏名会直接变成文件名污染项目记忆目录）——代码兜底，不指望模型守规矩。
+        val name = MemoryNameNormalizer.normalize(
+            o.optString("name", ""), o.optString("description", "")
+        )
         if (name.isBlank()) continue
         val kind = o.optString("kind", "").trim().lowercase()
         val type = MemoryConsolidator.normalizeType(o.optString("type", ""), kind)
@@ -123,7 +127,9 @@ internal fun parseMemoryOps(arr: JSONArray): List<MemoryOp> {
             body = o.optString("body", "").trim().take(MEMORY_BODY_MAX),
             priority = if (o.has("priority")) o.optInt("priority", defaultPriorityForKind(kind))
                 .coerceIn(-1, 100) else null,
-            scene = o.optString("scene", "").trim().take(60).ifBlank { null },
+            // 2026-12-16：scene 里的发言编号标记也剥掉（模型爱写「用户 #7075 决定…」，
+            // 而那个编号常常在库里查无此条 = 编造溯源）
+            scene = MemoryNameNormalizer.cleanScene(o.optString("scene", "")).take(60).ifBlank { null },
             sourceIds = sourceIds,
             targets = targets,
         )

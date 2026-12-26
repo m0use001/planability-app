@@ -45,7 +45,15 @@ class FocusTimerService : Service() {
                 updateNotification()
             }
             ACTION_PAUSE -> FocusTimerState.pause()
-            ACTION_RESUME -> FocusTimerState.resume()
+            ACTION_RESUME -> {
+                FocusTimerState.resume()
+                // 2026-12-22 根修「悬浮环不动」：ACTION_RESUME 原来只改状态不起 loop——
+                // 暂停态下服务被系统杀掉重建时 else 分支会 stopSelf（Paused≠Running），
+                // 之后点恢复 = 服务拉起但 tick 永远没跑 → remainSec 冻结 → 环/时间全停
+                // （通知 Chronometer 是系统自己走的，所以「通知在走、环不走」）。
+                // startLoop 自带 cancel 旧 job，幂等安全。
+                startLoop()
+            }
             ACTION_OVERLAY -> {
                 if (intent.getBooleanExtra(EXTRA_SHOW, true)) addOverlayIfNeeded() else removeOverlay()
             }
@@ -57,8 +65,10 @@ class FocusTimerService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
-                // 服务被重建：若状态仍在计时则继续循环
-                if (FocusTimerState.phase.value == FocusTimerState.Phase.Running) startLoop()
+                // 服务被重建：计时中或暂停中都继续循环——Paused 也保活（stopSelf 会让
+                // 下一次 resume 走上面的断链路径；Paused 时空转每秒 tick 无害）
+                val ph = FocusTimerState.phase.value
+                if (ph == FocusTimerState.Phase.Running || ph == FocusTimerState.Phase.Paused) startLoop()
                 else stopSelf()
             }
         }
@@ -118,7 +128,12 @@ class FocusTimerService : Service() {
         lastNotifKey = key
         runCatching { nm.notify(NOTIF_ID, Notify.focus(this, text, base, countDown)) }
             .onSuccess { android.util.Log.i("FocusNotif", "posted: $key") }
-            .onFailure { android.util.Log.e("FocusNotif", "notify failed", it) }
+            .onFailure {
+                // 失败（权限被撤/系统拒绝）时清 key：否则这个语义键被永久占住、
+                // 权限恢复后也永远不再重发，空/失败通知常驻
+                lastNotifKey = null
+                android.util.Log.e("FocusNotif", "notify failed", it)
+            }
     }
 
     /**
@@ -138,6 +153,9 @@ class FocusTimerService : Service() {
 
     /** 通知文案：阶段 + 轮次（时间交给 Chronometer；暂停时静态带上剩余） */
     private fun notifText(): String {
+        if (FocusTimerState.phase.value == FocusTimerState.Phase.Finished) {
+            return "已完成 ${FocusTimerState.roundsTotal} 轮 · 点此开始新一轮"
+        }
         val st = FocusTimerState.stage.value
         val stageLabel = when (st) {
             FocusTimerState.Stage.Work ->
@@ -158,12 +176,17 @@ class FocusTimerService : Service() {
                     Graph.focus.recordSession(FocusTimerState.plannedMin, completed = true)
                 }
                 val next = FocusTimerState.nextAfterWork()
-                val breakMin = if (next == FocusTimerState.Stage.LongBreak) s.pomoLongMin else s.pomoShortMin
-                Notify.remind(
-                    this, 9001, "专注完成 🍅",
-                    "第 ${FocusTimerState.round.value} 轮完成，休息 $breakMin 分钟",
-                    Notify.ROUTE_FOCUS
-                )
+                val isLast = next == FocusTimerState.Stage.LongBreak
+                val breakMin = if (isLast) s.pomoLongMin else s.pomoShortMin
+                // 2026-12-22 用户「根本没人知道长休完就结束」：最后一轮进长休时
+                // 明确告知「本轮最后一次长休，休完即结束」，不再和短休用同一句模糊文案。
+                val (title, body) = if (isLast) {
+                    "第 ${FocusTimerState.roundsTotal} 轮完成 · 最后一次长休 🍅" to
+                        "长休 $breakMin 分钟，休完整轮结束（可重新开始）"
+                } else {
+                    "专注完成 🍅" to "第 ${FocusTimerState.round.value} 轮完成，休息 $breakMin 分钟"
+                }
+                Notify.remind(this, 9001, title, body, Notify.ROUTE_FOCUS)
                 FocusTimerState.enterStage(next, breakMin)
             }
             FocusTimerState.Stage.ShortBreak -> {
@@ -180,19 +203,31 @@ class FocusTimerService : Service() {
 
     private fun finishCycle() {
         Notify.remind(
-            this, 9003, "番茄完成 🎉",
-            "已完成 ${FocusTimerState.roundsTotal} 轮番茄，好好休息",
+            this, 9003, "已完成 ${FocusTimerState.roundsTotal} 轮番茄 🎉",
+            "整轮结束，可以休息或开始新一轮",
             Notify.ROUTE_FOCUS
         )
-        FocusTimerState.reset()
+        // 2026-12-22 用户「长休完立即结束那休个什么 / 根本没人知道长休完就结束」：
+        // 不再 reset() 回 Idle（完成态 UI 永远看不到、轮数被清零）。进入 Finished 完成态，
+        // UI 显示「已完成 N 轮 · 再来一轮」，由用户自己决定何时重开。
+        FocusTimerState.finishCycle()
+        updateNotification() // 前台通知刷成完成态文案，不静默消失
+        updateNotification() // 前台通知刷成完成态文案，不静默消失
+        removeOverlay()
         stopSelf()
     }
 
     private fun startForegroundCompat() {
         // 点常驻通知 → 专注页（原来只指向 MainActivity，开 App 但停在别的 tab）
         val pi = Notify.openIntent(this, Notify.ROUTE_FOCUS)
+        // 2026-12-22 根修「专注横幅显示失败」：兜底通知原来**不带 title/text**（空通知），
+        // 而 heads-up 横幅取的是同 ID 首条快照、后续 updateNotification 覆盖不刷新已上屏横幅
+        // → 用户看到「应用名/刚刚」的空横幅（通知无 title 时系统显示应用名）。
+        // 兜底带上与正式通知相同的标题文案，首条横幅就有内容；计时仍交给随后的覆盖通知。
         val builder = NotificationCompat.Builder(this, "focus")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("专注进行中")
+            .setContentText(notifText())
             .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

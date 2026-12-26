@@ -164,8 +164,37 @@ private fun splitProseAndMath(content: String): List<Pair<Boolean, String>> {
  * [splitFenceSegments]（正则密集热点）。这里改为**跨组合的模块级 LruCache**：
  * key=原文、值不可变（MathSeg 全是 immutable data class），回场零解析成本。
  * 256 条 ≈ 一整个重型会话的段落集合。
+ *
+ * 2026-12-17 用户「又闪退了」补：**按字节限量，不按条数**。
+ * 原设计 256 条看似有限，但 key 是**整条消息原文**——实测微积分会话单条最大 35KB，
+ * 256 条最坏就是 9MB 纯 key（还没算 value 里 MathSeg 各自的文本副本）。
+ * 现在按「key+value 估出的字符总量」限 12MB：条数少的短消息照旧全留，
+ * 超大消息进来就把最旧的挤掉（LRU 语义不变，只是配额从「条」换成「字节」）。
+ *
+ * 2026-12-18 用户「AI 输出时还是掉帧」再补：**sizeOf 必须 O(1)**。
+ * 原来按 value 逐段累加字符数 → 每次 put / 每次淘汰都要**遍历整条消息的所有 segment**
+ * （一条 35KB 消息能切出几百段）→ 流式期间预热反复 put → 白烧 CPU。
+ * 现在只按 **key.length**（= 整条原文长度）计量：key 本身就是内存占用的大头，
+ * value 的文本是它的子集，用 key.length 近似足够准，且**恒定 O(1)**。
  */
-private val mathSegCache = LruCache<String, List<MathSeg>>(256)
+private val mathSegCache = object : LruCache<String, List<MathSeg>>(MATH_SEG_CACHE_MAX_CHARS) {
+    override fun sizeOf(key: String, value: List<MathSeg>): Int = key.length + 16
+}
+
+/** [mathSegCache] 的字符配额（12MB 字符 ≈ 24MB 内存，UTF-16 双字节）。 */
+private const val MATH_SEG_CACHE_MAX_CHARS = 12 * 1024 * 1024
+
+/**
+ * 2026-12-17 用户「又闪退了」：**预热跳过的消息长度上限**。
+ *
+ * 实测微积分会话（1289）有 1003 条消息、单条最大 35KB。全库预热把它们逐条
+ * `splitMathSegments` 解析，解析结果 + mathSegCache 的 key（整条原文）都留在堆里，
+ * 再叠 32MB 位图 LRU + 上下文面板的 assemble，256MB 堆见底（真机栈实锤 OOM）。
+ *
+ * 超过这个长度的消息**不参与后台预热**——它多半是工具结果/大段粘贴，
+ * 公式密度低而体积大，预热收益远小于代价；用户真要滑到它，走 interactive 档即时渲。
+ */
+private const val WARM_MAX_MD_CHARS = 12_000
 
 /** 块级公式「拆行重渲」结论缓存（2026-11-21 滚动单帧瞬移根治②）：gathered 决策原来只活在
  *  remember 里——LazyColumn item 滑出即销毁，回场从原始 latex 重新开始：先按单行渲、
@@ -515,8 +544,25 @@ internal fun splitInlineCjk(content: String): List<Pair<String, Boolean>> {
         return next
     }
     var i = 0
+    // 2026-12-09 用户截图（`$\underline{d(积分限)}{dx}$` 渲成「d(」带下划线 + 裸文本
+    // 「限)}{dx}」）：CJK/`\text{` 切点**不看花括号深度**，把 `\underline{…}` 组拦腰
+    // 切开——数学段剩 `\underline{d(` 残壳（jlatexmath 宽容渲出半个下划线）、
+    // 尾巴 `限)}{dx}` 落成裸文本。修：只准在**深度 0** 处切；组内的 CJK 不切，
+    // 留给下游 stripCjkLabels（剥词不破平衡）或 §I 的「结构内 \text{CJK} 在位整块渲」。
+    var depth = 0
     while (i < content.length) {
-        if (content.startsWith("\\text{", i)) {
+        val ch = content[i]
+        when {
+            ch == '\\' && i + 1 < content.length && content[i + 1] in "\\{}" -> {
+                // 转义符（\{ \} \\）：整体跳过，不计深度
+                math.append(content, i, i + 2)
+                i += 2
+                continue
+            }
+            ch == '{' -> depth++
+            ch == '}' -> if (depth > 0) depth--
+        }
+        if (content.startsWith("\\text{", i) && (depth == 0 || textGroupIsAnnotation(content, i))) {
             val close = content.indexOf('}', i + 6)
             if (close > 0) {
                 val inner = content.substring(i + 6, close)
@@ -526,18 +572,105 @@ internal fun splitInlineCjk(content: String): List<Pair<String, Boolean>> {
                 }
             }
         }
-        val c = content[i]
-        if (isCjkChar(c)) {
+        if (isCjkChar(ch) && (depth == 0 || groupIsPureAnnotation(content, i))) {
             val start = i
             while (i < content.length && isCjkChar(content[i])) i++
             i = emitProse(content.substring(start, i), i)
             continue
         }
-        math.append(c)
+        math.append(ch)
         i++
     }
     flushMath()
     return out
+}
+
+/**
+ * [splitInlineCjk] 的组内切点判据（2026-12-09）：位置 [pos] 处的 CJK（或 `\text{` 的内容）
+ * 连同两侧的括号/空白，是否**独占所在最内层 `{…}` 组**——
+ * `x^{(\text{主元})}` / `_{\text{其中}}`：组里只有这个标注 → 准切（上标标注连壳回行内的既有正例）；
+ * `\underline{d(积分限)}`：组里 CJK 前面还有 `d(` → 不切（切了剩 `\underline{d(` 残壳）。
+ */
+private fun groupIsPureAnnotation(content: String, pos: Int): Boolean {
+    // 回扫最内层未配对的 '{'
+    var d = 0
+    var open = -1
+    var k = pos - 1
+    while (k >= 0) {
+        val c = content[k]
+        if (c == '}') d++
+        else if (c == '{') {
+            if (d == 0) { open = k; break }
+            d--
+        }
+        k--
+    }
+    if (open < 0) return false
+    // 前扫该组的配对 '}'，组内 CJK 之后只许括号/空白
+    var d2 = 1
+    var j = pos
+    while (j < content.length) {
+        when (content[j]) {
+            '{' -> d2++
+            '}' -> { d2--; if (d2 == 0) break }
+        }
+        j++
+    }
+    if (j >= content.length) return false
+    // 组内容（open+1 .. j）只许 CJK / 空白 / 括号——出现字母、数字、反斜杠、
+    // 命令即说明组里还有别的数学内容（\underline{d(积分限)} 的 `d(`），不许切。
+    // CJK 本身合法（pos 可能落在 \text{ 之后、或裸 CJK run 中间）。
+    return content.substring(open + 1, j).all {
+        it.isWhitespace() || it in "()（）" || isCjkChar(it)
+    }
+}
+
+/**
+ * 组内 `\text{CJK}`（[i] 指向 `\text` 的反斜杠）是否是**整个父组的纯标注**——
+ * `x^{\text{ 主元 }}`：父组 `^{…}` 里只有这个 `\text` → 准切；
+ * `\underline{d(\text{积分限})}`：父组里还有 `d(` → 不切（切了剩残壳）。
+ * 判据两层：\text 内容纯（只 CJK/空白/括号）+ 父组在 `\text` 前后也只有空白/括号/上下标符。
+ */
+private fun textGroupIsAnnotation(content: String, i: Int): Boolean {
+    val b = i + 5
+    if (b >= content.length || content[b] != '{') return false
+    // \text 组的配对 close
+    var d = 1
+    var j = b + 1
+    while (j < content.length && d > 0) {
+        when (content[j]) {
+            '{' -> d++
+            '}' -> d--
+        }
+        j++
+    }
+    if (d != 0) return false
+    val tclose = j - 1
+    // 回扫父组的 '{'
+    var dd = 0
+    var p = -1
+    var k = i - 1
+    while (k >= 0) {
+        when (content[k]) {
+            '}' -> dd++
+            '{' -> { if (dd == 0) { p = k; break }; dd-- }
+        }
+        k--
+    }
+    if (p < 0) return true
+    if (content.substring(p + 1, i).any { !it.isWhitespace() && it !in "^_()（）" }) return false
+    // 前扫父组配对 close，\text 组之后只许空白/括号
+    var d2 = 1
+    var m = p + 1
+    while (m < content.length) {
+        when (content[m]) {
+            '{' -> d2++
+            '}' -> { d2--; if (d2 == 0) break }
+        }
+        m++
+    }
+    if (m >= content.length) return false
+    return content.substring(tclose + 1, m).all { it.isWhitespace() || it in "()（）" }
 }
 
 /**
@@ -1159,6 +1292,75 @@ internal fun splitDisplayCjkInline(latex: String): List<Pair<String, Boolean>>? 
  * `\mathrm{X}` 等价（直立罗马体、无上下限差异），切段时统一改写。
  * 嵌套大括号的参数（`\operatorname{arg{..}}`）不在此处理，交给 jlatexmath 原生报错回退。
  */
+/**
+ * **顶层成对裸竖线 → `\left|…\right|`**（2026-12-17 用户截图「绝对值丨的解析是不是有问题」
+ * 「右边那个积分号一边两竖线一边没有」；真机◆ 消息 8953）。
+ *
+ * ## 根因（jlatexmath-android 0.2.0 宏表实锤）
+ * AAR 内 `assets/org/scilab/forge/jlatexmath/TeXSymbols.xml`：
+ * ```xml
+ * <Symbol name="|" type="ord"/>                <!-- 裸竖线：普通符号，不参与定界 -->
+ * <Symbol name="vert" type="ord" del="true"/>  <!-- \vert：可伸缩定界符 -->
+ * ```
+ * 裸 `|` 是 **ord**、不是 **del**，因此**不参与定界**：`\int_0^\pi|…|` 里紧贴积分号的
+ * `|` 只是按基线排的普通字形，积分号的上标域在 `|` 处被截断 →
+ * 屏上渲染成「积分号一边两竖线、一边没有」。
+ *
+ * ## 为什么只改**顶层成对**的
+ * 裸 `|` 还有别的含义，改写必须挑得准，否则把公式改坏：
+ * - 整除 `a | b` —— **不成对**，不动；
+ * - 条件概率 `P(A|B)` —— 不成对，不动；
+ * - `{}`/`()`/`\left…\right` **内部**的竖线 —— 已在别的分组里，不动；
+ * - 竖线个数为**奇数** —— 无法判定配对，整条不动（宁可不改也不改错）。
+ *
+ * 纯函数，JVM 可测（门见 [AbsoluteBarDelimTest]）。
+ */
+internal fun normalizeAbsBars(latex: String): String {
+    // ① 找出所有**顶层**裸 `|`
+    val positions = mutableListOf<Int>()
+    var brace = 0
+    var paren = 0
+    var bracket = 0
+    var leftRight = 0
+    var i = 0
+    while (i < latex.length) {
+        val c = latex[i]
+        if (c == '\\' && i + 1 < latex.length) {
+            // \left / \right 要成对计数（它们的**内容**也不算顶层）
+            if (latex.startsWith("\\left", i)) leftRight++
+            else if (latex.startsWith("\\right", i) && leftRight > 0) leftRight--
+            // 跳过整个命令名（命令名是字母；非字母的转义如 \{ \} 只跳一个字符）
+            i++
+            while (i < latex.length && latex[i].isLetter()) i++
+            continue
+        }
+        when (c) {
+            '{' -> brace++
+            '}' -> if (brace > 0) brace--
+            '(' -> paren++
+            ')' -> if (paren > 0) paren--
+            '[' -> bracket++
+            ']' -> if (bracket > 0) bracket--
+            '|' -> if (brace == 0 && paren == 0 && bracket == 0 && leftRight == 0) positions += i
+        }
+        i++
+    }
+    // ② 少于两个 / 奇数个 → 不成对，不动
+    if (positions.size < 2 || positions.size % 2 != 0) return latex
+    // ③ 逐个改写：第 0、2、4… 个是开（第 1、3、5… 个是闭）
+    val sb = StringBuilder(latex.length + 16)
+    var prev = 0
+    var k = 0
+    for (pos in positions) {
+        sb.append(latex, prev, pos)
+        sb.append(if (k % 2 == 0) "\\left|" else "\\right|")
+        prev = pos + 1
+        k++
+    }
+    sb.append(latex, prev, latex.length)
+    return sb.toString()
+}
+
 private fun normalizeLatex(s: String, display: Boolean = false): String {
     val withOps = s.replace(Regex("\\\\operatorname\\*?\\{([^{}]*)\\}")) { m -> "\\mathrm{${m.groupValues[1]}}" }
     // 2026-11-17 用户截图（消息 7628 引用块）：`$\big]$` 整段渲染失败、回退成源码裸显，
@@ -1181,6 +1383,16 @@ private fun normalizeLatex(s: String, display: Boolean = false): String {
     // 语义完全等价（\lvert=\rvert=\vert=|，\lVert=\rVert=\Vert=‖），进解析器前统一改写；
     // 负向断言防误伤 \lvertneqq 这类以同前缀开头的真命令。
     out = Regex("\\\\[lr](Vert|vert)(?![A-Za-z])").replace(out) { m -> "\\" + m.groupValues[1] }
+
+    // 2026-12-17 用户截图「绝对值丨的解析是不是有问题」「右边那个积分号一边两竖线一边没有」
+    // （真机◆ 消息 8953，源公式 `\int_0^\pi|\sin x-\cos x|\,dx`）：
+    // jlatexmath-android 0.2.0 的 TeXSymbols.xml 里 **裸 `|` 是 `type="ord"`（普通符号）**，
+    // 而 `\vert` 是 `type="ord" del="true"`（可伸缩定界符）。裸竖线**不参与定界**，
+    // 于是紧贴积分号时：`\int_0^\pi|…|` 的上标域在 `|` 处被截断，竖线按基线排到积分号
+    // 右侧 → 屏上就是「积分号一边两竖线、一边没有」。
+    // 修：把**顶层成对**的裸 `|` 改写成 `\left|…\right|`，走定界符路径（同 \lvert 那条先例）。
+    // 奇数个（整除 `a|b`、条件概率 `P(A|B)`）与嵌套在 {} 内的都不动。
+    out = normalizeAbsBars(out)
 
     // 2026-11-18 真机（◆ 消息 7721，用户「又出现乱码」）：模型按《数学分析》中文
     // 教材惯例写双曲简写 `\sh`/`\ch`/`\th`（=sinh/cosh/tanh）与反双曲 `\arsh`/`\arch`/`\arth`
@@ -1489,8 +1701,11 @@ object LatexRender {
 
     // 2026-11-21 实测：一个线代会话全量预热就 4059 张 / 49MB（平均 12KB/张）。
     // 所以上限按「字节」为主（384MB），条数只用来兜住 inode/目录扫描成本。
+    // 2026-12-08 用户「微积分会话公式又要现场渲染」：原 20000 条太紧——几个重度会话
+    // （线代/微积分各 4000-8000 张）叠加就触顶，prune 把最旧（几天没重进的会话）的公式
+    // 删了。条数放宽到 48000（=384MB ÷ 平均 8KB/张），字节仍是主约束，条数只兜底。
     private const val DISK_MAX_BYTES = 384L * 1024 * 1024
-    private const val DISK_MAX_FILES = 20000
+    private const val DISK_MAX_FILES = 48000
     private const val DISK_PRUNE_EVERY = 64
 
     /** Application 启动时注入（`cacheDir`）；没注入就退化成纯内存缓存。 */
@@ -1541,8 +1756,22 @@ object LatexRender {
         }
     }
 
-    /** 文件名（纯函数，单测钉死稳定性）：SHA-1(`色|字号位模式|latex`) → hex。 */
+    /**
+     * 文件名（纯函数，单测钉死稳定性）：SHA-1(`色|字号位模式|latex`) → hex。
+     *
+     * 2026-12-18 用户「AI 输出时还是掉帧」：**SHA-1 结果记忆化**。
+     * 原来每次 `hasDisk` / `peekSize` 都要重算一次 SHA-1（key 里含 latex 全文，
+     * 可达几百字符）——流式输出期间预热每 55ms 全量重扫一次（1000+ 消息 × 数千公式），
+     * 实测**每秒五万次 SHA-1** + 十万次字符串分配，全在 Default 池抢 CPU → 掉帧。
+     * 现在 key → 文件名走一层 LRU（1024 条），同一公式只算一次 SHA-1。
+     *
+     * 缓存的是**纯函数的结果**（SHA-1 是确定性的），语义零变化；条目上限只是
+     * 「算过的 key 留多久」，与磁盘缓存的 prune 无关。
+     */
+    private val diskNameMemo = LruCache<String, String>(1024)
+
     internal fun diskName(key: String): String {
+        diskNameMemo.get(key)?.let { return it }
         val md = java.security.MessageDigest.getInstance("SHA-1")
         val bytes = md.digest(key.toByteArray(Charsets.UTF_8))
         val sb = StringBuilder(bytes.size * 2)
@@ -1551,12 +1780,31 @@ object LatexRender {
             if (v < 0x10) sb.append('0')
             sb.append(Integer.toHexString(v))
         }
-        return sb.toString()
+        val out = sb.toString()
+        diskNameMemo.put(key, out)
+        return out
     }
 
     private fun diskFile(k: String): java.io.File? {
         val d = diskDir ?: return null
         return java.io.File(d, diskName(k) + ".png")
+    }
+
+    /**
+     * **重进续命**（2026-12-08 用户「微积分会话公式又要现场渲染」根修之一）。
+     *
+     * 淘汰按 lastModified 从旧到新删。原只有 [bitmap] 真解码时才 [loadDisk] 刷新时间，
+     * 预热（[warmUpFormulas]）命中的条目直接跳过 → 「几天前看过、之后没滑到」的公式
+     * 时间停在渲染那天，是最旧一批、遇 prune 先死——用户感知就是「缓存不永久」。
+     * 现在预热命中也 touch：**打开过的会话公式全体续命**， LRU 语义 = 最近访问。
+     */
+    fun touchDisk(latex: String, textSizePx: Float, colorArgb: Int) {
+        val f = diskFile(key(latex, textSizePx, colorArgb)) ?: return
+        if (f.isFile) runCatching {
+            if (System.currentTimeMillis() - f.lastModified() > 60_000L) {
+                f.setLastModified(System.currentTimeMillis())
+            }
+        }
     }
 
     private fun loadDisk(k: String): Bitmap? {
@@ -1715,15 +1963,9 @@ private val renderWorker = kotlinx.coroutines.CoroutineScope(
             backgroundRenderQ.onReceive { it }
         }
         if (!task.result.isActive) continue       // 等待者已取消：作废，不白跑
-        val tt0 = android.os.SystemClock.elapsedRealtime()
         val bmp = runCatching { LatexRender.bitmap(task.latex, task.sizePx, task.colorArgb) }
             .onFailure { android.util.Log.w("LatexRender", "渲染任务异常: ${task.latex.take(40)}", it) }
             .getOrNull()
-        // 2026-11-21 探针：渲染耗时上报（与滚动帧时间同轴），用于判断「80ms 卡帧」是否
-        // 与公式渲染完成同帧——渲染在 Default 线程，但位图分配/GC 与首帧纹理上传会打到主线程。
-        io.github.m0use001.planability.core.ScrollTrace.noteLatexRender(
-            (android.os.SystemClock.elapsedRealtime() - tt0).toInt()
-        )
         task.result.complete(bmp)
     }
 }
@@ -1739,13 +1981,8 @@ private suspend fun renderInteractive(latex: String, sizePx: Float, colorArgb: I
     // 已有**的图也一起推迟了。滚动全程裸 LaTeX、松手瞬间十几条一起排队解码 + 十几次
     // 整段文本重排 = 那一下卡。磁盘命中只是解码（1~2ms），滚动中给出来毫无压力，
     // 所以只对「磁盘也没有、必须 jlatexmath 重算」的请求推迟。
-    val onDisk = LatexRender.hasDisk(latex, sizePx, colorArgb)
-    if (!onDisk && io.github.m0use001.planability.core.ScrollTrace.listScrolling) {
-        io.github.m0use001.planability.core.ScrollTrace.noteLatexDeferred()
-        io.github.m0use001.planability.core.ScrollTrace.awaitScrollIdle()
-        // 等待期间可能已被预热渲好（background 档不会被推迟）
-        LatexRender.peek(latex, sizePx, colorArgb)?.let { return it }
-    }
+    // 2026-12-06：滚动中推迟依赖的调试追踪门（ScrollTrace.listScrolling）已撤；
+    // 该门在 release 包恒 no-op， postponement 从未在产品线生效，随之整体移除。
     val task = RenderTask(latex, sizePx, colorArgb)
     interactiveRenderQ.send(task)
     return task.awaitResult()
@@ -1770,7 +2007,64 @@ private suspend fun RenderTask.awaitResult(): Bitmap? =
  * [maxFormulas] 封顶：2026-11-21 用户「把存量公式一起全渲染了」起**默认不限**
  * （原来 240 条，滚到后面的公式仍要现算）。磁盘里已有的直接跳过（`hasDisk`），
  * 所以重进会话时这一步几乎零成本，只有真正没见过的公式才会渲。
+ *
+ * 2026-12-17 用户「又闪退了」补两条护栏：
+ * ① **内存水位闸**（[io.github.m0use001.planability.core.MemoryGuard]）：堆余量不足就收手，
+ *    不硬撑到 OOM（OOM = 进程死 = 用户侧闪退）；
+ * ② **跳过超大消息**（> [WARM_MAX_MD_CHARS]）：一条几十 KB 的消息铺进解析缓存
+ *    性价比极低，且用户当下就在看这条，滑到时走 interactive 档即时渲更快。
  */
+/**
+ * **已预热过的公式记忆**（2026-12-18 用户「AI 输出时还是掉帧」）。
+ *
+ * 预热协程在流式结束后会重启（补跑新消息）。若每轮都把全量消息重扫一遍，
+ * 同一批老公式会被反复 `peek`/`hasDisk`——**每次 hasDisk 都要算一次 SHA-1**
+ * （key 含 latex 全文，可达几百字符）。实测流式期间每秒五万次 SHA-1，
+ * 全在 Default 池抢 CPU → **流式输出掉帧**。
+ *
+ * 这里记下「字号位模式|latex」的指纹，已处理过的**直接跳过**：
+ * 语义不变（渲过的结果在内存 LRU / 磁盘缓存里，滑到时照样命中），
+ * 但重复预热变成 O(1) 集合查找。
+ *
+ * 上限 [WARMED_KEYS_MAX]：超了清空重来（粗暴但正确，与 estMemo 同一套路）。
+ * 内存估算：每条 key ≈ 公式长度的两倍，1 万条约几 MB。
+ */
+private val warmedKeys = java.util.Collections.synchronizedSet(HashSet<String>())
+private const val WARMED_KEYS_MAX = 20_000
+
+/**
+ * **已预热过的消息记忆**（2026-12-18 用户「AI 输出时还是掉帧」，第二轮实测）。
+ *
+ * 设备端探针实测（模拟器 plan36，200 条不同文本）：
+ * `splitMathSegments × 200 = 277ms` —— **解析才是最大头**（1.4ms/条），
+ * 远大于 `hasDisk`（34ms/200）与 `peek`（5ms/200）。
+ *
+ * 而 `splitMathSegments` 在预热里是**按消息**调的（`for (md in markdowns)`），
+ * 流式期间预热协程每 55ms 重启一次 → 每轮都要对 1000+ 条消息**全量解析一遍**
+ * （mathSegCache 命中省掉真解析，但 LruCache 的 key 是**整条消息原文**，
+ * 命中判定要做长字符串 hash+equals → 每秒几十万字符比较）。
+ *
+ * 所以记忆必须放在**消息层**：整条消息处理过就跳过，
+ * 连 `splitMathSegments` 都不再调用。
+ *
+ * 指纹用 `length * 31 + hashCode()`（Int）：String 自带 hashCode 缓存 → O(1) 取值，
+ * 不必把全文再存一份。流式时消息内容会变长 → 指纹变 → 重新处理 ✓ 正确。
+ * 32-bit 指纹有极低概率碰撞（1 万条消息约 1%），最坏后果只是**该消息的公式
+ * 没预热**（滑到时现渲），不影响正确性。
+ */
+private val warmedMessages = java.util.Collections.synchronizedSet(HashSet<Int>())
+private const val WARMED_MESSAGES_MAX = 20_000
+
+/**
+ * 清空预热记忆（**仅测试用**）：让设备端探针能对比「记忆开 vs 记忆关」的
+ * 同一批消息的重扫成本（流的掉帧机制就是「每 55ms 全量重扫一次」）。
+ * 生产代码不调用。
+ */
+internal fun resetWarmMemoForTest() {
+    warmedKeys.clear()
+    warmedMessages.clear()
+}
+
 suspend fun warmUpFormulas(
     markdowns: List<String>,
     fontPx: Float,
@@ -1782,10 +2076,37 @@ suspend fun warmUpFormulas(
     screenPx: Float = 0f,
 ) {
     var enqueued = 0
+    // 2026-12-17 用户「又闪退了」根修之一：**内存水位闸**。
+    // 真机栈实锤 OOM 崩在 warmOne 里（Integer.toHexString 分配 16B 都失败）——堆早满了，
+    // 预热只是压死骆驼的最后一根稻草。批量渲染位图是堆大户（每张位图几 KB~几百 KB），
+    // 所以每渲一条前问一次水位；不够就**主动收手**，把余量留给用户正在做的事。
+    // 收手不是失败：磁盘缓存已渲染的那部分照样生效，下次进来继续。
+    var aborted = false
 
     suspend fun warmOne(latex: String, sizePx: Float) {
+        if (aborted) return
+        // 2026-12-18 用户「AI 输出时还是掉帧」：**已预热过的公式直接跳过**。
+        // 预热协程在流式结束后会重启（补跑新消息），若每次都把全量消息重扫一遍，
+        // 同一批老公式会被反复 peek/hasDisk（**每次一次 SHA-1**）→ 白烧 CPU。
+        // 这里记下「这条公式 × 这个字号」已处理过，之后直接 return——
+        // 语义不变（已渲染的在内存/磁盘 LRU 里，滑到时照样命中）。
+        val memoKey = sizePx.toRawBits().toString() + "|" + latex
+        if (!warmedKeys.add(memoKey)) return
+        if (warmedKeys.size > WARMED_KEYS_MAX) warmedKeys.clear()
+        if (enqueued > 0 && io.github.m0use001.planability.core.MemoryGuard.underPressure()) {
+            aborted = true
+            android.util.Log.w(
+                "LatexRender",
+                "公式预热因内存压力中止：${io.github.m0use001.planability.core.MemoryGuard.describe()}"
+            )
+            return
+        }
         if (LatexRender.peek(latex, sizePx, colorArgb) != null) return
-        if (LatexRender.hasDisk(latex, sizePx, colorArgb)) return
+        if (LatexRender.hasDisk(latex, sizePx, colorArgb)) {
+            // 磁盘已有也续命（prune 按最后修改时间淘汰，不让「打开过的会话」变最旧被删）
+            LatexRender.touchDisk(latex, sizePx, colorArgb)
+            return
+        }
         if (enqueued >= maxFormulas) return
         enqueued++
         // 2026-11-21 用户「我把所有已经产生的公式都渲染了」：**不再因滚动暂停预热**。
@@ -1797,6 +2118,20 @@ suspend fun warmUpFormulas(
     }
 
     for (md in markdowns) {
+        if (aborted) break
+        // 2026-12-17：**跳过超大消息的公式预热**。一条消息 35KB（实测微积分会话 max 35KB）
+        // 时，splitMathSegments 的解析结果 + mathSegCache 的 key（整条原文）都不小；
+        // 而这种消息里的公式用户往往当下就在看，滑到时走 interactive 档即时渲更合适，
+        // 不该在后台先把整条铺开。
+        if (md.length > WARM_MAX_MD_CHARS) continue
+        // 2026-12-18 用户「AI 输出时还是掉帧」：**消息级记忆**——
+        // 整条消息处理过就跳过，**连 splitMathSegments 都不再调用**。
+        // 探针实测解析是预热最大头（277ms/200 条），而流式期间预热每 55ms 重启一次
+        // → 每轮对 1000+ 条消息全量调一遍解析（缓存命中也要做长字符串 hash+equals）。
+        // 指纹变了（流式时消息变长）→ 自动重新处理，语义正确。
+        val msgFp = md.length * 31 + md.hashCode()
+        if (!warmedMessages.add(msgFp)) continue
+        if (warmedMessages.size > WARMED_MESSAGES_MAX) warmedMessages.clear()
         // splitMathSegments 本身也顺带焐热（模块级解析缓存的回填走这里）
         for (seg in splitMathSegments(md)) {
             if (seg !is MathSeg.Math) continue
@@ -2320,16 +2655,10 @@ internal fun latexFitMode(
     return if (scale >= minScale) LatexFitMode.Scaled else LatexFitMode.Scroll
 }
 
-/** 块级公式：居中显示，解析失败回退等宽原文（2026-11-21 外包一层分解探针） */
+/** 块级公式：居中显示，解析失败回退等宽原文 */
 @Composable
 fun LatexBlock(latex: String) {
-    // 2026-11-21 探针：组合内**就地**计时。SideEffect 要等整帧组合结束后才执行，会把本组件
-    // 之后所有兄弟节点的耗时都算进来（各段互相重叠、集体虚高）。组合期调用返回即取差值。
-    val t0 = android.os.SystemClock.elapsedRealtime()
     LatexBlockImpl(latex)
-    io.github.m0use001.planability.core.ScrollTrace.noteComposePart(
-        "式", (android.os.SystemClock.elapsedRealtime() - t0).toInt()
-    )
 }
 
 @Composable
@@ -2575,6 +2904,10 @@ internal fun splitAtTopRelations(latex: String, allowBinaryOps: Boolean = false)
     var leftRight = 0
     var parenDepth = 0
     var bracketDepth = 0
+    // 2026-12-08 用户实拍：`|x+c| ≤ |x-c| + 2|c|` 被劈成 `|x`/`+c|`/`…` 碎片——
+    // 裸绝对值 `|…|` 没有纳入深度防护，里面的 `+/-` 被当顶层二元运算符拆。
+    // 跟踪 `|` 配对深度（\left|\right| 已由 leftRight 覆盖，不再重复计数）。
+    var absDepth = 0
     while (i < latex.length) {
         val c = latex[i]
         if (c == '\\') {
@@ -2584,7 +2917,7 @@ internal fun splitAtTopRelations(latex: String, allowBinaryOps: Boolean = false)
             val rel = allRels.firstOrNull {
                 latex.startsWith(it, i) && latex.getOrNull(i + it.length)?.isLetter() != true
             }
-            if (rel != null && braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0) {
+            if (rel != null && braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0 && absDepth == 0) {
                 if (cur.isNotBlank()) parts.add(cur.toString().trim())
                 cur.clear()
                 cur.append(rel)
@@ -2600,7 +2933,7 @@ internal fun splitAtTopRelations(latex: String, allowBinaryOps: Boolean = false)
             continue
         }
         // unicode 关系符（单字符）：顶层才拆，行首悬挂同命令档（深度守卫同上）
-        if (c in UNICODE_REL_CHARS && braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0) {
+        if (c in UNICODE_REL_CHARS && braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0 && absDepth == 0) {
             if (cur.isNotBlank()) parts.add(cur.toString().trim())
             cur.clear()
             cur.append(c)
@@ -2614,18 +2947,20 @@ internal fun splitAtTopRelations(latex: String, allowBinaryOps: Boolean = false)
             ')' -> if (parenDepth > 0) parenDepth--
             '[' -> bracketDepth++
             ']' -> if (bracketDepth > 0) bracketDepth--
-            '&' -> if (braceDepth == 0 && leftRight == 0) { // 对齐符也是合法拆分点
+            '|' -> if (leftRight == 0) absDepth = if (absDepth == 0) 1 else 0
+            '&' -> if (braceDepth == 0 && leftRight == 0 && absDepth == 0) { // 对齐符也是合法拆分点
                 if (cur.isNotBlank()) parts.add(cur.toString().trim())
                 cur.clear()
                 i++
                 continue
             }
-            '+', '-', '−' -> if (allowBinaryOps && braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0) {
+            '+', '-', '−' -> if (allowBinaryOps && braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0 && absDepth == 0) {
                 // 二元 +/−：前一位是运算对象（数字/字母/括号/命令尾）才算二元；
-                // 行首的一元负号（前面是命令或开头）不拆
+                // 行首的一元负号（前面是命令或开头）不拆。
+                // 2026-12-08：绝对值闭合符 `|` 也是运算对象（`|x+c| + |x-c|` 的 + 是二元）
                 val prev = cur.trim().lastOrNull()
                 val binary = prev != null &&
-                    (prev.isLetterOrDigit() || prev == ')' || prev == '}' || prev == ']')
+                    (prev.isLetterOrDigit() || prev == ')' || prev == '}' || prev == ']' || prev == '|')
                 if (binary) {
                     if (cur.isNotBlank()) parts.add(cur.toString().trim())
                     cur.clear()
@@ -2661,6 +2996,8 @@ internal fun splitAtTopEquals(latex: String, maxParts: Int = 4): List<String>? {
     var leftRight = 0
     var parenDepth = 0
     var bracketDepth = 0
+    // 2026-12-08：绝对值 `|…|` 纳入深度防护（组内等号不是拆分点）
+    var absDepth = 0
     var i = 0
     while (i < latex.length) {
         val c = latex[i]
@@ -2680,7 +3017,8 @@ internal fun splitAtTopEquals(latex: String, maxParts: Int = 4): List<String>? {
             ')' -> if (parenDepth > 0) parenDepth--
             '[' -> bracketDepth++
             ']' -> if (bracketDepth > 0) bracketDepth--
-            '=' -> if (braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0) {
+            '|' -> if (leftRight == 0) absDepth = if (absDepth == 0) 1 else 0
+            '=' -> if (braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0 && absDepth == 0) {
                 if (cur.isNotBlank()) parts.add(cur.toString().trim())
                 cur.clear()
                 cur.append('=')
@@ -2712,6 +3050,8 @@ internal fun splitAtTopCommaGroups(latex: String): List<String>? {
     var leftRight = 0
     var parenDepth = 0
     var bracketDepth = 0
+    // 2026-12-08：绝对值 `|…|` 纳入深度防护（组内逗号不是拆分点）
+    var absDepth = 0
     var i = 0
     while (i < latex.length) {
         val c = latex[i]
@@ -2730,7 +3070,8 @@ internal fun splitAtTopCommaGroups(latex: String): List<String>? {
             ')' -> if (parenDepth > 0) parenDepth--
             '[' -> bracketDepth++
             ']' -> if (bracketDepth > 0) bracketDepth--
-            ',' -> if (braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0) {
+            '|' -> if (leftRight == 0) absDepth = if (absDepth == 0) 1 else 0
+            ',' -> if (braceDepth == 0 && leftRight == 0 && parenDepth == 0 && bracketDepth == 0 && absDepth == 0) {
                 // 只认后随空距命令的顶层逗号；裸逗号（集合记号/普通列举）不拆
                 var j = i + 1
                 while (j < latex.length && latex[j] == ' ') j++

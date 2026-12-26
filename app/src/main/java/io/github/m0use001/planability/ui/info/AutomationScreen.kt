@@ -59,11 +59,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.m0use001.planability.app.LocalOverlayClose
 import io.github.m0use001.planability.app.PredictiveBackOverlay
-import io.github.m0use001.planability.ai.mcp.McpClient
 import io.github.m0use001.planability.ai.ptl.ToolRegistry
 import io.github.m0use001.planability.ai.ptl.enabledPlugins
-import io.github.m0use001.planability.ai.mcp.McpRepo
-import io.github.m0use001.planability.ai.mcp.McpServer
 import io.github.m0use001.planability.core.ActionRegistry
 import io.github.m0use001.planability.core.AutomationStep
 import io.github.m0use001.planability.core.FlowRunner
@@ -107,7 +104,7 @@ fun AutomationScreen(
 ) {
     val scope = rememberCoroutineScope()
     val haptics = LocalHaptics.current
-    var tab by remember { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
+    var tab by remember { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
 
     val shell: @Composable () -> Unit = {
         Scaffold(
@@ -149,7 +146,7 @@ fun AutomationScreen(
                         // 「跳转」追加在**末尾**而不是插在自动化旁边：三处调用方
                         // （ProfileScreens / InfoCenterScreen）按 0=自动化 1=MCP 2=导入 传 initialTab，
                         // 插中间会让那三个入口全部错位到隔壁标签。
-                        listOf("自动化", "MCP", "导入", "跳转").forEachIndexed { i, label ->
+                        listOf("自动化", "导入", "跳转").forEachIndexed { i, label ->
                             // 二级 tab 切换 = 选择 → Select（全 app 同语义同手感）
                             Tab(selected = tab == i, onClick = { tab = i; haptics.perform(HapticEngine.Kind.Select) }, text = { Text(label) })
                         }
@@ -157,8 +154,7 @@ fun AutomationScreen(
                 }
                 when (tab) {
                     0 -> AutomationTab(embedded)
-                    1 -> McpTab()
-                    3 -> AppJumpPane()
+                    2 -> AppJumpPane()
                     else -> ImportTab()
                 }
             }
@@ -1056,111 +1052,6 @@ private fun FlowStepsSection(
     }
 }
 
-// ==================== MCP ====================
-
-@Composable
-private fun McpTab() {
-    val scope = rememberCoroutineScope()
-    val haptics = LocalHaptics.current
-    var list by remember { mutableStateOf<List<McpServer>>(emptyList()) }
-    var showAdd by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { list = McpRepo.all() }
-
-    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            Text(
-                "MCP 服务器（Streamable HTTP）：启用后其工具自动注入 AI 对话，调用走确认卡",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 8.dp)
-            )
-            val mcpState = androidx.compose.foundation.lazy.rememberLazyListState()
-            LazyColumn(
-                Modifier.fillMaxSize().reachedEndHaptic(mcpState),
-                state = mcpState
-            ) {
-                if (list.isEmpty()) item { io.github.m0use001.planability.ui.common.EmptyHint("还没有 MCP 服务器\n点右下角 + 添加") }
-                items(list, key = { it.id }) { s ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.animateItem()
-                            .fillMaxWidth()
-                            .padding(vertical = 5.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainer)
-                            .padding(12.dp)
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(s.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                s.url, style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1
-                            )
-                        }
-                        Switch(checked = s.enabled, onCheckedChange = { on ->
-                            // 开关 = 选择 → Select（与自动化列表里的开关同一手感）
-                            haptics.perform(HapticEngine.Kind.Select)
-                            scope.launch { McpRepo.save(s.copy(enabled = on)) }
-                        })
-                        TextButton(onClick = {
-                            haptics.perform(HapticEngine.Kind.Select)
-                            scope.launch {
-                                val n = runCatching { McpClient.listTools(s).size }.getOrDefault(-1)
-                                android.widget.Toast.makeText(
-                                    Graph.appContext,
-                                    if (n >= 0) "连接成功，$n 个工具" else "连接失败",
-                                    android.widget.Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }) { Text("测试") }
-                        IconButton(onClick = {
-                            haptics.perform(HapticEngine.Kind.Error)
-                            scope.launch { McpRepo.delete(s.id) }
-                        }) {
-                            Icon(AppIcons.Act.Delete, null, tint = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-                item { Spacer(Modifier.height(90.dp)) }
-            }
-        }
-        MediumFab(
-            onClick = { haptics.perform(HapticEngine.Kind.Tap); showAdd = true },
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp)
-        ) { Icon(AppIcons.Act.Add, contentDescription = "添加 MCP") }
-    }
-
-    if (showAdd) {
-        var name by remember { mutableStateOf("") }
-        var url by remember { mutableStateOf("") }
-        var headers by remember { mutableStateOf("") }
-        AlertDialog(
-            modifier = Modifier.motionEnter(),
-            onDismissRequest = { showAdd = false },
-            title = { Text("添加 MCP 服务器") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") }, singleLine = true)
-                    OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("端点 URL") }, singleLine = true)
-                    OutlinedTextField(value = headers, onValueChange = { headers = it }, label = { Text("请求头 JSON（可选）") }, minLines = 2)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (name.isNotBlank() && url.isNotBlank()) {
-                        scope.launch {
-                            McpRepo.save(McpServer(name = name.trim(), url = url.trim(), headersJson = headers.trim()))
-                            list = McpRepo.all()
-                        }
-                        showAdd = false
-                    }
-                }) { Text("保存") }
-            },
-            dismissButton = { TextButton(onClick = { showAdd = false }) { Text("取消") } }
-        )
-    }
-}
-
 // ==================== 导入 ====================
 
 @Composable
@@ -1168,7 +1059,6 @@ private fun ImportTab() {
     val scope = rememberCoroutineScope()
     val haptics = LocalHaptics.current
     var skillText by remember { mutableStateOf("") }
-    var mcpJson by remember { mutableStateOf("") }
     var msg by remember { mutableStateOf("") }
     // v24：导入他平台分享的对话
     var shareUrl by remember { mutableStateOf("") }
@@ -1285,26 +1175,6 @@ private fun ImportTab() {
         }) { Text("导入为技能") }
 
         Spacer(Modifier.height(14.dp))
-        Text("导入 MCP 配置（JSON）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-        Text(
-            "常见平台格式：{\"mcpServers\":{\"名称\":{\"url\":\"…\"}}}（http/sse 端点）",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        OutlinedTextField(
-            value = mcpJson, onValueChange = { mcpJson = it },
-            label = { Text("MCP 配置 JSON") }, minLines = 3,
-            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
-        )
-        TextButton(onClick = {
-            scope.launch {
-                val n = importMcpJson(mcpJson)
-                haptics.perform(if (n > 0) HapticEngine.Kind.Success else HapticEngine.Kind.Error)
-                msg = if (n > 0) "已导入 $n 个 MCP 服务器" else "未解析到可导入的服务器"
-            }
-        }) { Text("导入 MCP 服务器") }
-
-        Spacer(Modifier.height(14.dp))
         Text("插件能力包", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         var pluginState by remember { mutableStateOf<Set<String>?>(null) }
         LaunchedEffect(msg) { pluginState = ToolRegistry.enabledPlugins() }
@@ -1351,23 +1221,6 @@ internal fun parseSkillMd(text: String): Pair<String, String> {
         .replace(Regex("\\s+"), "-")
         .lowercase()
     return name to (fmDesc ?: "")
-}
-
-/** mcpServers JSON → 入库数量 */
-internal suspend fun importMcpJson(json: String): Int {
-    val root = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return 0
-    val servers = root.optJSONObject("mcpServers") ?: root
-    var n = 0
-    servers.keys().forEach { name ->
-        val o = servers.optJSONObject(name) ?: return@forEach
-        val url = o.optString("url").ifBlank { o.optString("serverUrl") }
-        if (url.isNotBlank()) {
-            val headers = o.optJSONObject("headers")?.toString() ?: ""
-            McpRepo.save(McpServer(name = name.take(40), url = url, headersJson = headers))
-            n++
-        }
-    }
-    return n
 }
 
 /** v64 宽屏右板：选中任务的详情板——运行 / 日志 / 编辑都在板上。 */

@@ -60,8 +60,13 @@ private const val INJECT_BODY_CHARS = 900
  */
 internal const val MEMORY_SCOPE_ALL: Long = -1L
 
+// 2026-12-24：handoff 写入时 inIndex=1（[MemoryPipeline]/[MemoryConsolidator] 都写 true），
+// 旧判据 `|| m.inIndex` 把**别的项目的 handoff 全放行**了——微积分新会话让 AI 读交接记忆，
+// 它把 8 个项目的「handoff-current」全列出来问要哪个（用户实报）。
+// handoff 只在**本项目**内可见（全局那份 projectId=0 仍可见）。
 internal fun recallableInScope(m: MemoryEntity, projectScope: Long): Boolean =
-    projectScope < 0L || m.projectId == 0L || m.projectId == projectScope || m.inIndex
+    projectScope < 0L || m.projectId == 0L || m.projectId == projectScope ||
+        (m.inIndex && m.type != "handoff")
 
 /**
  * 一条记忆能否当作**现行事实**使用：未删、未过期、未作废、未被取代，且在会话作用域内。

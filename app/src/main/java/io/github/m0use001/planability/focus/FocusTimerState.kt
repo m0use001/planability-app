@@ -137,6 +137,21 @@ object FocusTimerState {
         return (_remainSec.value.toFloat() / total).coerceIn(0f, 1f)
     }
 
+    /**
+     * 整轮完成（最后一轮的长休结束）。2026-12-22 用户报「根本没人知道长休完就结束，
+     * 而且长休完立即结束那休个什么」——原来 finishCycle 直接 reset() 回 Idle，
+     * 完成态 UI（Phase.Finished）永远看不到、轮数也被清零。
+     * 现在进入 **Finished 完成态**：保留 round/roundsTotal 供 UI 显示「已完成 N 轮」，
+     * 计时归零、停在完成态等用户自己点「再来一轮」（按钮已支持 Idle/Finished 开始）。
+     */
+    fun finishCycle() {
+        _phase.value = Phase.Finished
+        _remainSec.value = 0
+        _totalSec.value = 0
+        elapsedSec = 0
+        // 不重置 countUp/stage/round——完成态展示要用；下次 startFocus 会重新初始化。
+    }
+
     fun reset() {
         _phase.value = Phase.Idle
         _remainSec.value = 0

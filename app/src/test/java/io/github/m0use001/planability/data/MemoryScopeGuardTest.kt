@@ -153,7 +153,7 @@ class MemoryScopeGuardTest {
         assertTrue(
             "scope=0 必须是「全局+常驻」，不能再等于全库（MEMORY_SCOPE_ALL 才是全库）",
             src.contains("internal const val MEMORY_SCOPE_ALL: Long = -1L") &&
-                src.contains("projectScope < 0L || m.projectId == 0L || m.projectId == projectScope || m.inIndex")
+                src.contains("(m.inIndex && m.type != \"handoff\")")
         )
     }
 
@@ -161,8 +161,8 @@ class MemoryScopeGuardTest {
     fun `工作层注入必须按会话作用域过滤`() {
         val dao = source("src/main/java/io/github/m0use001/planability/data/MemoryEntities.kt")
         assertTrue(
-            "workingLayer/countWorking 的 SQL 必须带 :scope 过滤（本项目+全局+常驻）",
-            dao.contains(":scope < 0 OR projectId = :scope OR projectId = 0 OR inIndex = 1")
+            "workingLayer/countWorking 的 SQL 必须带 :scope 过滤（本项目+全局+常驻，handoff 不豁免）",
+            dao.contains(":scope < 0 OR projectId = :scope OR projectId = 0 OR (inIndex = 1 AND type != 'handoff')")
         )
         assertTrue(
             "injectionBlock 必须把 projectScope 传给 workingLayer/countWorking",

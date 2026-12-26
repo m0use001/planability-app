@@ -32,11 +32,31 @@ class CalendarDropTest {
     }
 
     @Test
-    fun `15分钟吸附_33dp约49分钟吸附到45分`() {
+    fun `5分钟吸附_33dp约49分钟吸附到50分`() {
         val (s, e) = base()
-        // 33dp = 49.5 分钟 → /15 四舍五入 = 3 格 = 45 分钟
+        // 33dp = 49.5 分钟 → Math.round 50 → 50 分（默认 5 分钟网格）
         val (ns, _) = computeDropMillis(s, e, 0f, 33f, 140f, 40f, zone)
-        assertEquals(LocalDateTime.of(2026, 11, 21, 10, 45).ms(), ns)
+        assertEquals(LocalDateTime.of(2026, 11, 21, 10, 50).ms(), ns)
+    }
+
+    @Test
+    fun `关掉吸附后自由1分钟落点`() {
+        val (s, e) = base()
+        // 33dp = 49.5 → round 50；snapStep=0 不吸附 → 10:50（本例恰好同值，换个非5倍数位移）
+        // 17dp = 25.5 → round 26 → 10:26（吸附开=10:25，关=10:26）
+        val (on, _) = computeDropMillis(s, e, 0f, 17f, 140f, 40f, zone, snapStep = 5)
+        val (off, _) = computeDropMillis(s, e, 0f, 17f, 140f, 40f, zone, snapStep = 0)
+        assertEquals(LocalDateTime.of(2026, 11, 21, 10, 25).ms(), on)
+        assertEquals(LocalDateTime.of(2026, 11, 21, 10, 26).ms(), off)
+    }
+
+    @Test
+    fun `snapMinute 纯函数 5分钟网格与关闭`() {
+        assertEquals(0, snapMinute(2, 5))       // 2 分 → 0
+        assertEquals(5, snapMinute(3, 5))       // 3 分（≥半格）→ 5
+        assertEquals(1320, snapMinute(1318, 5)) // 21:58 → 22:00
+        assertEquals(1318, snapMinute(1318, 0))  // step=0 关吸附 → 原样
+        assertEquals(15, snapMinute(16, 15))    // 任意 step 通用
     }
 
     @Test
@@ -63,5 +83,43 @@ class CalendarDropTest {
         val (ns, ne) = computeDropMillis(s, e, 0f, 800f, 140f, 40f, zone)
         assertEquals(LocalDateTime.of(2026, 11, 21, 23, 0).ms(), ns)
         assertEquals(LocalDateTime.of(2026, 11, 22, 0, 0).ms(), ne)
+    }
+
+    // ---------- 2026-12-20 用户「移动计划死活比整点多5分钟」根修：绝对网格吸附 ----------
+
+    /** 带尾数基准：2026-12-20 21:50 → 22:50（线代笔记实锤；40dp/小时口径） */
+    private fun raggedBase(): Pair<Long, Long> {
+        val s = LocalDateTime.of(2026, 12, 20, 21, 50).atZone(zone).toInstant().toEpochMilli()
+        return s to s + 60L * 60000
+    }
+
+    @Test
+    fun `带尾数的块下拖到整点附近吸附回整点`() {
+        val (s, e) = raggedBase()
+        // 21:50 下拖 7dp@40dp/h=10.5min→round 11→raw 22:01→5分钟网格 → 22:00
+        // （5 分钟网格下整点仍是合法刻度；旧 15 分钟相对式这里会给 22:05）
+        val (ns, ne) = computeDropMillis(s, e, 0f, 7f, 140f, 40f, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 22, 0).ms(), ns)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 23, 0).ms(), ne)
+        assertEquals(e - s, ne - ns) // 时长铁律
+    }
+
+    @Test
+    fun `带尾数的块轻拖尾数被5分钟网格吃掉`() {
+        val (s, e) = raggedBase()
+        // 0dp 原位 raw=21:50，落在 5 分钟网格上（50%5=0）→ 21:50 不动；
+        // 轻拖 2dp（3 分钟）raw=21:53 → 5 分钟网格四舍五入 → 21:55
+        val (stay, _) = computeDropMillis(s, e, 0f, 0f, 140f, 40f, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 21, 50).ms(), stay)
+        val (snapped, _) = computeDropMillis(s, e, 0f, 2f, 140f, 40f, zone)
+        assertEquals(LocalDateTime.of(2026, 12, 20, 21, 55).ms(), snapped)
+    }
+
+    @Test
+    fun `整点块吸附语义不变`() {
+        val (s, e) = base()
+        // 10:00 下拖 15dp@40dp/h=22.5min → Math.round 23 → raw 10:23 → 5 分钟网格 → 10:25
+        val (ns, _) = computeDropMillis(s, e, 0f, 15f, 140f, 40f, zone)
+        assertEquals(LocalDateTime.of(2026, 11, 21, 10, 25).ms(), ns)
     }
 }

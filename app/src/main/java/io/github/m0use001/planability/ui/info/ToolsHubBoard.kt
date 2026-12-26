@@ -29,7 +29,7 @@ fun ToolsHubSubBoard(onDone: () -> Unit) {
     var tab by remember { mutableStateOf(0) }
     var restored by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        Graph.settings.kvGet("shell.freeze.hub.tools")?.toIntOrNull()?.takeIf { it in 0..2 }?.let { tab = it }
+        val old = Graph.settings.kvGet("shell.freeze.hub.tools")?.toIntOrNull(); tab = if (old == 2) 1 else 0
         restored = true
     }
     LaunchedEffect(tab, restored) {
@@ -49,7 +49,7 @@ fun ToolsHubSubBoard(onDone: () -> Unit) {
     val switcher: @Composable () -> Unit = {
         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)) {
             AppButtonGroup(
-                options = listOf("能力与插件", "MCP", "命令"),
+                options = listOf("能力与插件", "命令"),
                 selectedIndex = tab,
                 onSelect = { tab = it },
                 animatedIndex = tabSlide.value,
@@ -62,10 +62,6 @@ fun ToolsHubSubBoard(onDone: () -> Unit) {
         when (tab) {
             0 -> PluginMarketScreen(
                 onDone = onDone, mode = 0, topSwitcher = switcher, insideOverlay = true, embedded = true
-            )
-            1 -> AutomationScreen(
-                onDone = onDone, initialTab = 1, topSwitcher = switcher,
-                insideOverlay = true, hideTabs = true, embedded = true
             )
             else -> MemoryScreen(
                 onDone = onDone, initialType = "skill", topSwitcher = switcher,

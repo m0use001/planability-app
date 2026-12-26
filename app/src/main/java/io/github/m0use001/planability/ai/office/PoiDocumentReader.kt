@@ -124,13 +124,61 @@ object PoiDocumentReader {
      *
      * 2026-11-09：按页输出 `[第N页]` 锚点。原来整份 PDF 抽成一坨，模型没法回答
      * "第 3 页那句怎么写的"、改稿也无从定位；页码是 PDF 唯一的天然坐标。
+     *
+     * 2026-12-17 用户「叫 AI 读几页，结果解析了 4 分钟」根修：加 [pageFrom]/[pageTo]
+     * **按页范围抽**。原来只有 [pageCap]（=从头抽 N 页），模型想看第 30 页也必须
+     * 把前 30 页全抽一遍——大 PDF 上光这一步就几分钟。现在指定范围时**只抽那几页**。
+     * 页范围还会写进结果头，模型据此知道「共几页、这次读了哪几页」。
      */
-    fun readPdfText(f: File, minChars: Int = 20): String? = runCatching {
+    /**
+     * PDFBox `PDDocument.load` 的**文件大小上限**（2026-12-20）。
+     *
+     * 真机事故：微积分教材 `Calculus(9th Edition)-…pdf` = **270MB / 783 页扫描件**。
+     * 每次读「第 289–296 页」都会 `PDDocument.load(f)` 把**整本**解析进 Dalvik 堆
+     * （256MB 上限）→ 进程崩溃前 `Dalvik used=197MB / max=256MB`，主线程连 120 字节
+     * 都分不出来 → `OutOfMemoryError at Choreographer$FrameDisplayEventReceiver.onVsync` 闪退。
+     *
+     * 超过上限就不做文字层抽取（返回 null），调用方落到 `readPdfByOcr`
+     * （`PdfRenderer` 按页流式渲染，不载全本）——扫描件本来就没文字层，走 OCR 才对。
+     */
+    internal const val PDFBOX_MAX_BYTES = 32L * 1024 * 1024
+
+    /** 这份 PDF 要不要跳过 PDFBox 文字层（纯函数，便于单测）。 */
+    internal fun skipPdfBoxFor(bytes: Long): Boolean = bytes > PDFBOX_MAX_BYTES
+
+    fun readPdfText(
+        f: File,
+        minChars: Int = 20,
+        pageCap: Int = 400,
+        pageFrom: Int = 0,
+        pageTo: Int = 0,
+    ): String? = runCatching {
+        // 2026-12-20：超大 PDF 不走 PDFBox（整本进堆 → OOM 闪退）→ 交给 PdfRenderer 逐页 OCR
+        if (skipPdfBoxFor(f.length())) return null
         PDDocument.load(f).use { doc ->
             if (doc.isEncrypted) runCatching { doc.setAllSecurityToBeRemoved(true) }
             val out = StringBuilder()
             val total = doc.numberOfPages
-            for (p in 1..total) {
+            // 2026-12-17：按页范围（1 起；pageTo=0 表示到范围末）。
+            // 范围越界要夹住并明说，不能静默。
+            val ranged = pageFrom > 0
+            val from = if (ranged) pageFrom.coerceIn(1, total.coerceAtLeast(1)) else 1
+            val to = if (ranged) {
+                val t = if (pageTo > 0) pageTo else from
+                t.coerceIn(from, total.coerceAtLeast(from))
+            } else {
+                // 2026-12-16：页数也进预算（超大 PDF 逐页抽文字会拖很久、内存也涨）；
+                // 截断的部分在结果里明说，不静默丢。
+                minOf(total, maxOf(1, pageCap))
+            }
+            if (ranged) {
+                out.append("[PDF 共 ").append(total).append(" 页，本次只读第 ")
+                    .append(from).append("-").append(to).append(" 页]\n")
+            } else if (to < total) {
+                out.append("[PDF 共 ").append(total).append(" 页，本次只抽取前 ")
+                    .append(to).append(" 页的文字]\n")
+            }
+            for (p in from..to) {
                 val pageText = PDFTextStripper().apply {
                     startPage = p
                     endPage = p
@@ -150,7 +198,10 @@ object PoiDocumentReader {
      * 渲染是本地操作，零费用；失败一律返回空表（快照是增强不是必需品）。
      */
     suspend fun snapshotPdfPages(
-        context: Context, f: File, snapDir: File, cap: Int = 24
+        context: Context, f: File, snapDir: File, cap: Int = 24,
+        /** 2026-12-17：**页范围**（1 起；pageTo=0 表示到范围末）。指定后只渲染那几页快照，
+         *  不再从第 1 页渲 24 张——渲染每页要一张 4M 像素的位图，是大 PDF 卡几分钟的另一半原因。 */
+        pageFrom: Int = 0, pageTo: Int = 0
     ): List<File> = runCatching {
         var fd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
@@ -160,10 +211,31 @@ object PoiDocumentReader {
             if (renderer.pageCount == 0) return emptyList()
             snapDir.mkdirs()
             val out = ArrayList<File>()
-            for (i in 0 until minOf(renderer.pageCount, maxOf(0, cap))) {
+            val ranged = pageFrom > 0
+            val startIdx: Int
+            val endIdx: Int
+            if (ranged) {
+                val from = pageFrom.coerceIn(1, renderer.pageCount)
+                val to = (if (pageTo > 0) pageTo else from).coerceIn(from, renderer.pageCount)
+                startIdx = from - 1
+                endIdx = to
+            } else {
+                startIdx = 0
+                endIdx = minOf(renderer.pageCount, maxOf(0, cap))
+            }
+            for (i in startIdx until endIdx) {
+                // 2026-12-16：尺寸进内存预算（RenderBudget）——超大页 ×2 会一次要几百 MB，
+                // 分配失败常被系统直接杀进程（用户实报：叫 AI 读超大 PDF 闪退）。
                 val page = renderer.openPage(i)
-                val bmp = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                val (bw, bh) = io.github.m0use001.planability.core.RenderBudget.sizeFor(page.width, page.height)
+                val bmp = runCatching {
+                    Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                }.getOrNull()
+                if (bmp == null) {
+                    runCatching { page.close() }
+                    continue
+                }
+                runCatching { page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
                 page.close()
                 val sink = File(snapDir, "%02d.png".format(i + 1))
                 java.io.FileOutputStream(sink).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -190,6 +262,12 @@ object PoiDocumentReader {
         context: Context, f: File,
         snapDir: File? = null,
         snapPageCap: Int = 24,
+        /** 2026-12-16：OCR 处理的页数上限（每页一次云端 OCR：又慢又花钱；超出的页在结果里明说） */
+        ocrPageCap: Int = 60,
+        /** 2026-12-17：**页范围**（1 起；pageTo=0 表示到范围末）。指定后只 OCR 那几页，
+         *  不再从第 1 页一路扫——这是「叫 AI 读几页却等 4 分钟」的根修（每页一次云端 OCR）。 */
+        pageFrom: Int = 0,
+        pageTo: Int = 0,
         ocr: suspend (Context, Uri) -> String
     ): String? = runCatching {
         var fd: ParcelFileDescriptor? = null
@@ -200,15 +278,49 @@ object PoiDocumentReader {
             if (renderer.pageCount == 0) return null
             val out = StringBuilder()
             val tmp = File(context.cacheDir, "pdf_ocr_page_${System.currentTimeMillis()}.png")
+            // 2026-12-16：页数也进预算——每页一次**云端 OCR**（花钱+慢），超大 PDF
+            // 一口气几百页既烧钱又可能把端侧内存顶爆。超出的页不静默丢，明说处理到哪一页。
+            val totalPages = renderer.pageCount
+            // 2026-12-17：页范围优先；有范围就只做那几页（预算另行按范围算）。
+            val ranged = pageFrom > 0
+            val startIdx: Int
+            val endIdx: Int
+            if (ranged) {
+                val from = pageFrom.coerceIn(1, totalPages.coerceAtLeast(1))
+                val to = (if (pageTo > 0) pageTo else from).coerceIn(from, totalPages.coerceAtLeast(from))
+                startIdx = from - 1
+                endIdx = to
+                out.append("[PDF 共 ").append(totalPages).append(" 页，本次只 OCR 第 ")
+                    .append(from).append("-").append(to).append(" 页]\n")
+            } else {
+                startIdx = 0
+                endIdx = minOf(totalPages, maxOf(1, ocrPageCap))
+                if (endIdx < totalPages) {
+                    out.append("[PDF 共 ").append(totalPages).append(" 页，本次只处理前 ")
+                        .append(endIdx).append(" 页（超大 PDF 全量 OCR 会很慢且成本高）]\n")
+                }
+            }
             try {
-                for (i in 0 until renderer.pageCount) {
+                for (i in startIdx until endIdx) {
                     val page = renderer.openPage(i)
-                    // 2 倍渲染：小字在 1x 下 OCR 识别率明显下降
-                    val bmp = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    // 2 倍渲染（小字 OCR 识别率更好），但**尺寸进内存预算**：超大页 ×2
+                    // 一次要几百 MB，分配失败会被系统杀进程（用户实报：读超大 PDF 闪退）。
+                    val (bw, bh) = io.github.m0use001.planability.core.RenderBudget.sizeFor(page.width, page.height)
+                    val bmp = runCatching {
+                        Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                    }.getOrNull()
+                    if (bmp == null) {
+                        runCatching { page.close() }
+                        out.append("[第").append(i + 1).append("页]（该页尺寸过大，跳过渲染）\n")
+                        continue
+                    }
+                    runCatching { page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
                     page.close()
                     // cap 内的页写快照（保留），cap 外沿用临时文件（OCR 完即删）
-                    val sink = if (snapDir != null && i < snapPageCap)
+                    // 2026-12-17：页范围模式下，范围内的页**全部**写快照（它们就是用户要的那几页，
+                    // 快照是版式/公式的视觉兜底）；范围外的页数不参与。
+                    val keepSnap = (ranged || i < snapPageCap)
+                    val sink = if (keepSnap && snapDir != null)
                         File(snapDir.apply { mkdirs() }, "%02d.png".format(i + 1)) else tmp
                     java.io.FileOutputStream(sink).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
                     bmp.recycle()

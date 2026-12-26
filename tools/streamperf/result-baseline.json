@@ -1,0 +1,13 @@
+{
+  "tag": "baseline",
+  "final_status": "done",
+  "gfx": {
+    "frames": 653,
+    "janky": 512,
+    "janky_pct": 78.41,
+    "p50": 34,
+    "p90": 200,
+    "p95": 250
+  },
+  "mdperf_slow_lines": 7
+}

@@ -48,10 +48,22 @@ class ModelSheetInsetsTest {
             oneM.toInt(),
             io.github.m0use001.planability.data.contextWindowOf("deepseek-ai/deepseek-v4.1-flash")
         )
-        // 目录外的名字仍走老猜测表（deepseek 官方 1M / 老托管 128k / 未知 32k 兜底）
+        // 目录外的名字仍走老猜测表（deepseek 官方 1M / 老托管 128k）
         assertEquals(1_000_000, io.github.m0use001.planability.data.contextWindowOf("deepseek-v4-flash-official"))
         assertEquals(128_000, io.github.m0use001.planability.data.contextWindowOf("deepseek-r1"))
-        assertEquals(32_000, io.github.m0use001.planability.data.contextWindowOf("some-nim-model"))
+        // 2026-12-24：未知模型兜底 32K → 1M（不再静默把历史砍到 12K 下限并锚死）
+        assertEquals(1_000_000, io.github.m0use001.planability.data.contextWindowOf("some-nim-model"))
+    }
+
+    @Test
+    fun `网关新API模型全量命中真实窗口_不再掉32K兜底`() {
+        val windows = io.github.m0use001.planability.ai.pool.RoutabilityCatalog.MODEL_WINDOWS
+        assertTrue("窗口真源应与网关 config.json 同步（≥40 条）", windows.size >= 40)
+        windows.forEach { (name, win) ->
+            assertEquals("窗口真源未命中：$name", win.toInt(), io.github.m0use001.planability.data.contextWindowOf(name))
+        }
+        // ◆ 「辅助学习微积分」用的正是这个模型，曾经的元凶（32K → 预算 12K → 砍 1058 条）
+        assertEquals(1_000_000, io.github.m0use001.planability.data.contextWindowOf("nvidia/nemotron-3-ultra-550b-a55b"))
     }
 
     @Test
@@ -85,8 +97,14 @@ class ModelSheetInsetsTest {
      *  终版=结构重排：模型列表 LazyColumn(weight(1f,fill=false)) 自己滚，思考强度整段
      *  落在滚动区之外**钉底**，打开即完整可见（模拟器 22:51 实测：1080×2400、导航栏顶
      *  2337、"max" bottom=2289）；尾部显式 Spacer 保留（底缘留白）。 */
+    /**
+     * 2026-12-08 用户三报（思考滑条滑不动 / 两种思考选择方式并存 / 面板无法下拉收回）：
+     * 终版设计 = **思考选择唯一入口是发送设置面板的 chips**；本 sheet 只列模型。
+     * 同时恢复 sheet 手势（把手可下拉收回）——11-15 的 sheetGesturesEnabled=false
+     * 会连内部 Slider 一起禁拖，且列表已缩成纯模型行，抢手势老风险消失。
+     */
     @Test
-    fun `模型与思考 sheet：思考强度钉底、列表内滚`() {
+    fun `选择模型 sheet：纯模型列表、无思考滑条、手势可拖拽关闭`() {
         val src = source("app/src/main/java/io/github/m0use001/planability/ui/info/ChatScreen.kt")
         val sheet = src.indexOf("fun ModelPickerSheet")
         assertTrue("找不到 ModelPickerSheet", sheet >= 0)
@@ -96,12 +114,14 @@ class ModelSheetInsetsTest {
         assertTrue("模型列表必须 LazyColumn(weight(1f, fill = false)) 自己滚",
             body.contains("androidx.compose.foundation.lazy.LazyColumn") &&
                 body.contains("weight(1f, fill = false)"))
-        // 思考强度整段（标题/滑条/五档行）必须落在 LazyColumn 之后=滚动区之外
-        val afterList = body.substringAfter("HorizontalDivider")
-        assertTrue("思考强度行+滑条+档位行必须钉在列表之后（打开即见，不依赖滚动）",
-            afterList.contains("思考强度") && afterList.contains("Slider") &&
-                afterList.contains("ThinkingLevels.label(lv)"))
-        // 尾部显式导航栏 Spacer 保留（sheet 底缘与手势条之间留白）
+        // 思考滑条已被移除：真回潮风险是 **Slider( 调用**。2026-12-14 用户点名
+        // 「这里看不到思考强度（12-08 砍过头）」→ 面板改以 **chips 形态**展示档位，
+        // 「思考强度」四字合法出现在标签/注释里，不能再当违禁串（假红）。
+        assertTrue("本 sheet 不许回潮思考滑条（档位只许 chips 形态）",
+            !body.contains("Slider("))
+        // 手势条款已随 12-14 设计演进（`976b1511` 真机验收过）：面板只剩 chips+点选，
+        // **有意** sheetGesturesEnabled=false 取消滑动收起（当年禁它是为了救 Slider 拖动，
+        // Slider 没了这条约束就失效）。保留的硬约束只有：不许回潮 Slider(。
         assertTrue("sheet 尾部必须保留显式导航栏高度 Spacer",
             body.contains("Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))"))
         // 整列 verticalScroll 不许回潮（它把档位行送进折叠线以下，①②两刀的教训）

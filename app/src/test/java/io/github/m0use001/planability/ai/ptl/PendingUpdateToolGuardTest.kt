@@ -67,4 +67,32 @@ class PendingUpdateToolGuardTest {
         assertTrue("没有 status 守卫（已入库/已忽略的草稿不能被改）",
             block.contains("if (item.status != \"pending\")"))
     }
+
+    /** 2026-12-07 用户反馈「草稿状态下的备注改不了」：pending_update 缺 note 参数。 */
+    @Test
+    fun `改备注必须落 extra 并同步 payload`() {
+        assertTrue("ToolDefs 的 pending_update 没有 note 参数",
+            ToolRegistry.ALL.first { it.name == "pending_update" }
+                .params.any { it.name == "note" })
+        val block = life.substringAfter("private suspend fun pendingUpdate")
+            .substringBefore("private suspend fun pendingSuggest")
+        assertTrue("note 参数没落到 extra（备注真源是 PendingItem.extra）",
+            block.contains("copy(extra ="))
+        assertTrue("改备注没同步 payload 的 note——commit 取 note 是 payload 优先，不改 payload 等于没改",
+            block.contains("pb.put(\"note\", nt.extra)"))
+    }
+
+    /**
+     * 2026-12-07 用户反馈：AI 只看得到「#1852-#1857」没法确认哪条对应周三——
+     * pending_query 输出行必须带备注（extra）与 timeText 解析出的具体日期。
+     */
+    @Test
+    fun `pending_query 输出必须带备注与解析日期`() {
+        val block = exec.substringAfter("\"pending_query\" -> {")
+            .substringBefore("\"memory_search\" -> {")
+        assertTrue("pending_query 输出行没带备注（extra）——同标题草稿 AI 没法区分",
+            block.contains("备注："))
+        assertTrue("timeText 没解析成具体日期标注（「周日」这类描述 AI 对不上编号）",
+            block.contains("firstDateInText(p.timeText"))
+    }
 }
